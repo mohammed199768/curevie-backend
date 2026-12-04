@@ -4,6 +4,7 @@ const { emitToUser } = require('../../utils/socket');
 const { paginate, paginationMeta } = require('../../utils/pagination');
 const { logger } = require('../../utils/logger');
 const { t } = require('../../utils/i18n/ar');
+const push = require('../../utils/push');
 
 const NOTIF_TYPES = {
   CASE_CREATED: 'CASE_CREATED',
@@ -20,6 +21,7 @@ const NOTIF_TYPES = {
   VIP_GRANTED: 'VIP_GRANTED',
   EARNINGS_PAID: 'EARNINGS_PAID',
   REPORT_PUBLISHED: 'REPORT_PUBLISHED',
+  ID_CHECK_HELP: 'ID_CHECK_HELP',
 };
 
 function createNotificationService(notifRepo) {
@@ -45,6 +47,8 @@ function createNotificationService(notifRepo) {
 
     const targets = new Map(valid.map((n) => [`${n.userRole}:${n.userId}`, n]));
     await Promise.all([...targets.values()].map((n) => emitUnreadUpdate(n.userId, n.userRole)));
+    // Push to the recipients' devices in the background; a slow push service never delays the request.
+    push.sendToRecipients(valid).catch((err) => logger.warn('PUSH_SEND_FAILED', { message: err.message }));
     return valid;
   }
 

@@ -15,8 +15,8 @@ if [ -d .git ]; then
   git pull origin main
 fi
 
-echo "==> Building Docker image..."
-docker compose build backend
+echo "==> Building Docker images..."
+docker compose build backend idcheck
 
 echo "==> Starting the database and Redis..."
 docker compose up -d --wait postgres redis

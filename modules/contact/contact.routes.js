@@ -5,6 +5,7 @@ const { apiLimiter, readLimiter, guestRequestLimiter } = require('../../middlewa
 const asyncHandler = require('../../utils/asyncHandler');
 const pool = require('../../config/db');
 const notificationService = require('../notifications/notification.service');
+const idChecks = require('../verification/id-check.service');
 
 const router = express.Router();
 
@@ -49,13 +50,18 @@ router.get('/', authenticate, adminOnly, readLimiter, asyncHandler(async (req, r
     pool.query('SELECT COUNT(*)::int AS total FROM contact_messages'),
     pool.query('SELECT COUNT(*)::int AS unread_count FROM contact_messages WHERE is_read = FALSE'),
     pool.query(
-      `SELECT id, name, email, phone, message, is_read, read_at, created_at
+      `SELECT id, name, email, phone, message, is_read, read_at, created_at, source, id_check_id
        FROM contact_messages
        ORDER BY created_at DESC
        LIMIT $1 OFFSET $2`,
       [limit, offset]
     ),
   ]);
+
+  // "Contact the admin" messages carry the ID check they are about (one query for the whole page).
+  const checkIds = [...new Set(dataResult.rows.map((row) => row.id_check_id).filter(Boolean))];
+  const checks = new Map((await idChecks.getChecks(checkIds)).map((check) => [check.id, idChecks.adminView(check)]));
+  for (const row of dataResult.rows) row.id_check = row.id_check_id ? checks.get(row.id_check_id) || null : null;
 
   const total = countResult.rows[0]?.total || 0;
 

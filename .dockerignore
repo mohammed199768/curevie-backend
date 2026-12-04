@@ -26,3 +26,4 @@ FILE.txt
 err*.txt
 seed_output.log
 tmp-*.pdf
+idcheck/

@@ -4,7 +4,8 @@ const Joi = require('joi');
 // REUSABLE RULES
 // =============================================
 const uuid = Joi.string().uuid();
-const phone = Joi.string().pattern(/^[0-9+\-\s()]{7,20}$/).messages({
+// The one phone rule for every phone field (digits, + - spaces and brackets; 7–20 characters).
+const phone = Joi.string().trim().pattern(/^[0-9+\-\s()]{7,20}$/).messages({
   'string.pattern.base': 'Invalid phone number format',
 });
 const password = Joi.string().min(8).max(100)
@@ -242,6 +243,7 @@ const providerRatingsQuerySchema = Joi.object({
 });
 
 module.exports = {
+  phone,
   loginSchema,
   registerSchema,
   changePasswordSchema,

@@ -53,6 +53,8 @@ services:
       REDIS_URL: redis://redis:6379
       DB_SSL: "false"
       WHATSAPP_SESSION_DIR: /app/data/whatsapp-session
+      # Reads ID photos (service "idcheck" below). If it is down, uploads are accepted as UNCHECKED.
+      IDCHECK_URL: http://idcheck:8000
     volumes:
       - uploads_data:/app/uploads
       - logs_data:/app/logs
@@ -70,6 +72,18 @@ services:
       timeout: 15s
       retries: 3
       start_period: 90s
+
+  # Reads the machine-readable lines of ID photos (FastMRZ). Internal only: no published port.
+  idcheck:
+    build:
+      context: ./idcheck
+    container_name: curevie_idcheck
+    restart: unless-stopped
+    environment:
+      IDCHECK_WORKERS: "2"
+    mem_limit: 1g
+    cpus: 2
+    networks: [curevie_net]
 
   nginx:
     image: nginx:1.26-alpine

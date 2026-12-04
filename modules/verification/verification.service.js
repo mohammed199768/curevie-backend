@@ -4,6 +4,10 @@
  * Registered patients verify once: the ID and the verified phone stay on the account for every later
  * order (a new profile phone needs a new code). Guests verify on every order: they upload the ID first
  * (id_document_token) and confirm a code sent to their phone (verification_token), then order.
+ *
+ * Every uploaded ID is checked automatically (id-check.service.js). Ordering needs an ID whose check is
+ * VERIFIED, APPROVED (by an admin) or UNCHECKED (reader unavailable). Patients who uploaded before checks
+ * existed have no check row and keep ordering as before.
  */
 const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
@@ -12,6 +16,7 @@ const SettingsRepository = require('../../repositories/SettingsRepository');
 const { AppError } = require('../../middlewares/errorHandler');
 const { savePrivateFile, deleteStoredFile } = require('../../utils/storage');
 const messaging = require('../../utils/messaging');
+const idChecks = require('./id-check.service');
 
 const settingsRepo = new SettingsRepository(pool);
 
@@ -22,6 +27,8 @@ const TOKEN_TTL_SECONDS = 30 * 60;
 const TOKEN_AUDIENCE = 'phone-verification';
 const GUEST_ID_TTL_HOURS = 24;
 const JORDAN_MOBILE = /^9627\d{8}$/;
+// The ID must be a photo: the automatic check reads images only.
+const ID_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 const hashCode = (phone, code) => crypto.createHash('sha256').update(`${phone}:${code}:${process.env.JWT_SECRET}`).digest('hex');
 
@@ -134,63 +141,114 @@ function phoneTokenMatches(token, phone) {
   }
 }
 
-/** Stores an ID document: on the patient's account, or as a guest upload claimed by the next order. */
-async function saveIdDocument(user, file) {
+/** What the uploaded ID is compared with: the patient's account, or (guests) the name given and adulthood. */
+async function expectedFor(user, guestName) {
+  if (user?.role !== 'PATIENT') return { name: guestName || null, requireAdult: true };
+  const { rows } = await pool.query(
+    `SELECT full_name, gender, to_char(date_of_birth, 'YYYY-MM-DD') AS date_of_birth FROM patients WHERE id = $1`,
+    [user.id]
+  );
+  if (!rows[0]) throw new AppError('Patient account not found', 404, 'NOT_FOUND');
+  return { name: rows[0].full_name, sex: rows[0].gender, birthDate: rows[0].date_of_birth };
+}
+
+/**
+ * Checks and stores an ID photo: on the patient's account, or as a guest upload claimed by the next order.
+ * The file is kept even when the check fails, so the admin can look at it if the patient asks for help.
+ */
+async function saveIdDocument(user, file, { guestName } = {}) {
+  if (!ID_PHOTO_TYPES.has(file.mimetype)) {
+    throw new AppError('Upload a photo of the ID (JPG, PNG or WebP)', 400, 'ID_PHOTO_REQUIRED');
+  }
+  // Read before any write: the reader can take a moment and must not hold a database connection.
+  const result = await idChecks.runCheck(file.buffer, await expectedFor(user, guestName));
   const key = await savePrivateFile(file.buffer, { folder: 'id-documents', mimeType: file.mimetype });
   const name = String(file.originalname || '').slice(0, 255);
+  const client = await pool.connect();
+  let oldKey = null;
   try {
+    await client.query('BEGIN');
+    let response;
     if (user?.role === 'PATIENT') {
-      const { rows } = await pool.query(
+      const { rows } = await client.query(
         `UPDATE patients p
          SET id_document_key = $2, id_document_name = $3, id_document_mime = $4, id_document_uploaded_at = NOW(),
              updated_at = NOW()
-         FROM (SELECT id, id_document_key AS old_key FROM patients WHERE id = $1) old
+         FROM (SELECT id, id_document_key AS old_key FROM patients WHERE id = $1 FOR UPDATE) old
          WHERE p.id = old.id
          RETURNING p.id_document_uploaded_at, old.old_key`,
         [user.id, key, name, file.mimetype]
       );
       if (!rows[0]) throw new AppError('Patient account not found', 404, 'NOT_FOUND');
-      if (rows[0].old_key) await deleteStoredFile(rows[0].old_key).catch(() => {});
-      return { uploaded_at: rows[0].id_document_uploaded_at };
+      oldKey = rows[0].old_key;
+      const checkId = await idChecks.insertCheck(client, result, { patientId: user.id });
+      response = { uploaded_at: rows[0].id_document_uploaded_at, checkId };
+    } else {
+      const { rows } = await client.query(
+        `INSERT INTO id_document_uploads (file_key, file_name, file_mime, expires_at)
+         VALUES ($1, $2, $3, NOW() + ($4::int * INTERVAL '1 hour')) RETURNING id, expires_at`,
+        [key, name, file.mimetype, GUEST_ID_TTL_HOURS]
+      );
+      const checkId = await idChecks.insertCheck(client, result, { uploadId: rows[0].id });
+      response = { id_document_token: rows[0].id, expires_at: rows[0].expires_at, checkId };
     }
-    const { rows } = await pool.query(
-      `INSERT INTO id_document_uploads (file_key, file_name, file_mime, expires_at)
-       VALUES ($1, $2, $3, NOW() + ($4::int * INTERVAL '1 hour')) RETURNING id, expires_at`,
-      [key, name, file.mimetype, GUEST_ID_TTL_HOURS]
-    );
-    return { id_document_token: rows[0].id, expires_at: rows[0].expires_at };
+    await client.query('COMMIT');
+    if (oldKey) await deleteStoredFile(oldKey).catch(() => {});
+    const { checkId, ...data } = response;
+    return { ...data, id_check: idChecks.patientView(await idChecks.getCheck(checkId)) };
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     await deleteStoredFile(key).catch(() => {});
     throw err;
+  } finally {
+    client.release();
   }
 }
 
-/** Moves a guest's ID upload onto their new order (inside the order's transaction). */
-async function claimGuestIdDocument(client, token, caseId) {
+const idNotAccepted = () => new AppError('The ID was not accepted', 403, 'VERIFICATION_REQUIRED',
+  { missing: ['id_document'], id_check: 'FAILED' });
+
+/**
+ * Moves a guest's ID upload onto their new order (inside the order's transaction). When the ID is required,
+ * an upload whose check failed (and was not approved by an admin) cannot be used.
+ */
+async function claimGuestIdDocument(client, token, caseId, { mustBeAccepted }) {
   if (!token) return null;
   const { rows } = await client.query(
-    `UPDATE id_document_uploads SET used_at = NOW(), case_id = $2
-     WHERE id = $1 AND used_at IS NULL AND expires_at > NOW()
-     RETURNING file_key, file_name, file_mime`,
-    [token, caseId]
+    `SELECT u.id, u.file_key, u.file_name, u.file_mime, c.id AS check_id, c.status AS check_status
+     FROM id_document_uploads u LEFT JOIN id_checks c ON c.upload_id = u.id
+     WHERE u.id = $1 AND u.used_at IS NULL AND u.expires_at > NOW()
+     FOR UPDATE OF u`,
+    [token]
   );
-  if (!rows[0]) throw new AppError('Upload the ID document again', 400, 'ID_DOCUMENT_EXPIRED', { missing: ['id_document'] });
+  const upload = rows[0];
+  if (!upload) throw new AppError('Upload the ID document again', 400, 'ID_DOCUMENT_EXPIRED', { missing: ['id_document'] });
+  if (mustBeAccepted && upload.check_id && !idChecks.isAccepted(upload.check_status)) throw idNotAccepted();
+  await client.query('UPDATE id_document_uploads SET used_at = NOW(), case_id = $2 WHERE id = $1', [upload.id, caseId]);
   await client.query(
-    `UPDATE cases SET guest_id_document_key = $2, guest_id_document_name = $3, guest_id_document_mime = $4
+    `UPDATE cases SET guest_id_document_key = $2, guest_id_document_name = $3, guest_id_document_mime = $4,
+       guest_id_check_id = $5
      WHERE id = $1`,
-    [caseId, rows[0].file_key, rows[0].file_name, rows[0].file_mime]
+    [caseId, upload.file_key, upload.file_name, upload.file_mime, upload.check_id]
   );
-  return rows[0];
+  return upload;
 }
 
 async function patientStatus(patientId, db = pool) {
-  const { rows } = await db.query(
-    'SELECT phone, phone_verified_at, phone_verified_number, id_document_key, id_document_uploaded_at FROM patients WHERE id = $1',
-    [patientId]
-  );
+  const [{ rows }, check] = await Promise.all([
+    db.query(
+      'SELECT phone, phone_verified_at, phone_verified_number, id_document_key, id_document_uploaded_at FROM patients WHERE id = $1',
+      [patientId]
+    ),
+    idChecks.latestPatientCheck(patientId, db),
+  ]);
   const patient = rows[0];
   if (!patient) throw new AppError('Patient account not found', 404, 'NOT_FOUND');
+  const uploaded = Boolean(patient.id_document_key);
   return {
+    // Uploaded, and either accepted by the check or uploaded before checks existed (no check row).
+    id_document_accepted: uploaded && (!check || idChecks.isAccepted(check.status)),
+    id_check: uploaded ? idChecks.patientView(check) : null,
     phone: patient.phone,
     phone_verified: Boolean(patient.phone_verified_at)
       && patient.phone_verified_number === messaging.normalizePhone(patient.phone),
@@ -203,7 +261,7 @@ async function patientStatus(patientId, db = pool) {
 async function assertPatientCanOrder(client, patientId) {
   const [rules, status] = await Promise.all([requirements(), patientStatus(patientId, client)]);
   const missing = [];
-  if (rules.require_id && !status.id_document_uploaded) missing.push('id_document');
+  if (rules.require_id && !status.id_document_accepted) missing.push('id_document');
   if (rules.require_phone && !status.phone_verified) missing.push('phone');
   if (missing.length) {
     throw new AppError('Verify your identity before ordering', 403, 'VERIFICATION_REQUIRED', { missing });
@@ -220,7 +278,7 @@ async function applyGuestVerification(client, caseId, { guestPhone, phoneToken, 
   if (missing.length) {
     throw new AppError('Verify your identity before ordering', 403, 'VERIFICATION_REQUIRED', { missing });
   }
-  if (idDocumentToken) await claimGuestIdDocument(client, idDocumentToken, caseId);
+  if (idDocumentToken) await claimGuestIdDocument(client, idDocumentToken, caseId, { mustBeAccepted: rules.require_id });
   if (phoneOk) await client.query('UPDATE cases SET guest_phone_verified_at = NOW() WHERE id = $1', [caseId]);
 }
 

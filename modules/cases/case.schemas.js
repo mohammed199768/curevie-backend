@@ -8,10 +8,9 @@ const {
   RECIPIENT_AGE_GROUPS,
 } = require('./case.constants');
 
+const { phone } = require('../../utils/schemas');
+
 const uuid = Joi.string().uuid();
-const phone = Joi.string().trim().pattern(/^[0-9+\-\s()]{7,20}$/).messages({
-  'string.pattern.base': 'Invalid phone number format',
-});
 
 const itemSchema = Joi.object({
   type: Joi.string().valid(...ITEM_TYPES).required(),

@@ -16,7 +16,13 @@ const secrets = require('./secrets');
 
 const GRAPH_API = 'https://graph.facebook.com/v21.0';
 const TIMEOUT_MS = 8000;
-const DEFAULTS = { template_code: 'curevie_code', template_order: 'curevie_order_received', language: 'ar' };
+// template_admin: the alert to the admin's own number (not editable from the admin; submit it to Meta with this name).
+const DEFAULTS = {
+  template_code: 'curevie_code',
+  template_order: 'curevie_order_received',
+  template_admin: 'curevie_admin_alert',
+  language: 'ar',
+};
 
 let cache = null; // { status, phone_number, account_name, config, last_error } from whatsapp_channels
 
@@ -41,6 +47,7 @@ function credentials() {
       token: process.env.WHATSAPP_TOKEN,
       template_code: process.env.WHATSAPP_TEMPLATE_CODE || DEFAULTS.template_code,
       template_order: process.env.WHATSAPP_TEMPLATE_TRACKING || DEFAULTS.template_order,
+      template_admin: DEFAULTS.template_admin,
       language: process.env.WHATSAPP_TEMPLATE_LANG || DEFAULTS.language,
     };
   }
@@ -142,6 +149,13 @@ function status() {
   };
 }
 
+// Body parameters of each message's template, in template order.
+const BODY_PARAMS = {
+  ORDER_TRACKING: (params) => [`#${params.reference}`, params.link],
+  ADMIN_ALERT: (params) => [params.name, params.phone],
+};
+const TEMPLATE_NAME = { ORDER_TRACKING: 'template_order', ADMIN_ALERT: 'template_admin' };
+
 function templatePayload(to, kind, params, creds) {
   const language = { code: creds.language };
   if (kind === 'PHONE_CODE') {
@@ -160,16 +174,17 @@ function templatePayload(to, kind, params, creds) {
       },
     };
   }
+  if (!BODY_PARAMS[kind]) throw new Error(`UNKNOWN_MESSAGE_KIND ${kind}`);
   return {
     messaging_product: 'whatsapp',
     to,
     type: 'template',
     template: {
-      name: creds.template_order,
+      name: creds[TEMPLATE_NAME[kind]],
       language,
       components: [{
         type: 'body',
-        parameters: [{ type: 'text', text: `#${params.reference}` }, { type: 'text', text: params.link }],
+        parameters: BODY_PARAMS[kind](params).map((text) => ({ type: 'text', text: String(text) })),
       }],
     },
   };

@@ -6,6 +6,7 @@ const ChatRepository = require('../../repositories/ChatRepository');
 const SettingsRepository = require('../../repositories/SettingsRepository');
 const InsuranceRepository = require('../../repositories/InsuranceRepository');
 const verification = require('../verification/verification.service');
+const idChecks = require('../verification/id-check.service');
 const messaging = require('../../utils/messaging');
 const events = require('./case.events');
 const { t } = require('../../utils/i18n/ar');
@@ -196,7 +197,8 @@ function serviceActions(service, caseRow, user) {
   };
 }
 
-const IDENTITY_FIELDS = ['patient_phone_verified_at', 'patient_has_id_document', 'guest_phone_verified_at', 'guest_has_id_document'];
+const IDENTITY_FIELDS = ['patient_phone_verified_at', 'patient_has_id_document', 'guest_phone_verified_at', 'guest_has_id_document',
+  'guest_id_check_id'];
 
 function shapeCaseRow(row, user) {
   const shaped = { ...row };
@@ -208,8 +210,8 @@ function shapeCaseRow(row, user) {
   return shaped;
 }
 
-/** Admin only: was the phone verified, where to open the ID document and the messages sent. */
-function identityView(caseRow) {
+/** Admin only: was the phone verified, the ID and its automatic check, and the messages sent. */
+async function identityView(caseRow) {
   const guest = caseRow.patient_id == null;
   const hasDocument = guest ? caseRow.guest_has_id_document : caseRow.patient_has_id_document;
   return {
@@ -218,6 +220,10 @@ function identityView(caseRow) {
       ? (guest ? `/verification/id-documents/cases/${caseRow.id}` : `/verification/id-documents/patients/${caseRow.patient_id}`)
       : null,
     messages_path: `/verification/cases/${caseRow.id}/messages`,
+    // Guests: the check of the upload sent with this order. Patients: the check of their current ID.
+    id_check: idChecks.adminView(guest
+      ? (caseRow.guest_id_check_id ? await idChecks.getCheck(caseRow.guest_id_check_id) : null)
+      : (hasDocument ? await idChecks.latestPatientCheck(caseRow.patient_id) : null)),
   };
 }
 
@@ -338,7 +344,7 @@ async function buildCaseView(caseRow, user) {
     appointments: visibleAppointments,
     provider_files: visibleFiles.map((file) => shapeFile(caseRow.id, file)),
     insurance: shapeInsurance(caseRow, insuranceRequest, allServices, user),
-    ...(user.role === 'ADMIN' ? { identity: identityView(caseRow) } : {}),
+    ...(user.role === 'ADMIN' ? { identity: await identityView(caseRow) } : {}),
     ...(expenses ? { expenses } : {}),
     invoice: shapeInvoice(invoice, user, isLead),
     case_actions: {

@@ -3,8 +3,13 @@
  *
  *   POST /phone/request                  { phone } → code sent by WhatsApp/SMS (guest or patient)
  *   POST /phone/confirm                  { phone, code } → { verification_token, account_verified }
- *   POST /id-document                    multipart file: patient → saved on the account;
- *                                        guest → { id_document_token } for the order
+ *   POST /id-document                    multipart file (+ full_name for guests): checked automatically;
+ *                                        patient → saved on the account; guest → { id_document_token };
+ *                                        both → id_check { status, reasons, document }
+ *   POST /id-check/contact               failed check → message to the admin (contact messages, notification,
+ *                                        WhatsApp to the admin number); guests send id_document_token, name, phone
+ *   POST /id-checks/:id/approve          admin: accept a failed check by hand
+ *   GET  /id-checks/:id/document         admin: the photo a check was made on
  *   GET  /status                         patient: what is verified and what ordering requires
  *   GET  /id-documents/patients/:id      admin: a patient's ID document
  *   GET  /id-documents/cases/:id         admin: the ID a guest sent with an order
@@ -20,12 +25,16 @@ const { AppError } = require('../../middlewares/errorHandler');
 const asyncHandler = require('../../utils/asyncHandler');
 const { uploadCaseFile } = require('../../utils/upload');
 const { readStoredFile, mimeTypeForKey, sendFile } = require('../../utils/storage');
+const { audit } = require('../../utils/logger');
 const messaging = require('../../utils/messaging');
 const verification = require('./verification.service');
+const idChecks = require('./id-check.service');
+
+const { phone: optionalPhone } = require('../../utils/schemas');
 
 const router = express.Router();
 const uuidParams = Joi.object({ id: Joi.string().uuid().required() });
-const phone = Joi.string().trim().pattern(/^[0-9+\-\s()]{7,20}$/).required();
+const phone = optionalPhone.required();
 
 // Only patients and guests verify; staff accounts have no reason to.
 function patientsAndGuests(req, res, next) {
@@ -58,8 +67,38 @@ router.post(
   apiLimiter,
   ...uploadCaseFile,
   asyncHandler(async (req, res) => {
-    if (!req.file) throw new AppError('A photo or PDF of the ID is required', 400, 'NO_FILE');
-    return res.status(201).json({ data: await verification.saveIdDocument(req.user, req.file) });
+    if (!req.file) throw new AppError('A photo of the ID is required', 400, 'NO_FILE');
+    const guestName = typeof req.body?.full_name === 'string' ? req.body.full_name.trim().slice(0, 100) : null;
+    return res.status(201).json({ data: await verification.saveIdDocument(req.user, req.file, { guestName }) });
+  })
+);
+
+const contactSchema = Joi.object({
+  id_document_token: Joi.string().uuid(),
+  name: Joi.string().trim().min(2).max(100),
+  phone: optionalPhone,
+  note: Joi.string().trim().max(500).allow(''),
+});
+
+router.post(
+  '/id-check/contact',
+  guestOrAuthenticated,
+  patientsAndGuests,
+  guestRequestLimiter,
+  validate(contactSchema),
+  asyncHandler(async (req, res) => {
+    const isGuest = !req.user;
+    if (isGuest && (!req.body.id_document_token || !req.body.name || !req.body.phone)) {
+      throw new AppError('Name, phone and the uploaded ID are required', 400, 'VALIDATION_ERROR');
+    }
+    const result = await idChecks.contactAdmin({
+      user: req.user,
+      idDocumentToken: req.body.id_document_token,
+      name: req.body.name,
+      phone: req.body.phone,
+      note: req.body.note,
+    });
+    return res.status(result.sent ? 201 : 200).json({ data: result });
   })
 );
 
@@ -109,6 +148,28 @@ router.get(
     );
     return sendDocument(res, rows[0], 'id-document');
   })
+);
+
+router.post(
+  '/id-checks/:id/approve',
+  authenticate,
+  adminOnly,
+  apiLimiter,
+  validate(uuidParams, 'params'),
+  asyncHandler(async (req, res) => {
+    const check = await idChecks.approve(req.params.id, req.user.id);
+    audit('ID_CHECK_APPROVED', { userId: req.user.id, role: req.user.role, targetId: req.params.id, targetType: 'id_check', ip: req.ip });
+    return res.json({ data: check });
+  })
+);
+
+router.get(
+  '/id-checks/:id/document',
+  authenticate,
+  adminOnly,
+  readLimiter,
+  validate(uuidParams, 'params'),
+  asyncHandler(async (req, res) => sendDocument(res, await idChecks.documentFor(req.params.id), 'id-document'))
 );
 
 router.get(

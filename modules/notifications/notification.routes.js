@@ -4,6 +4,7 @@ const { authenticate } = require('../../middlewares/auth');
 const { apiLimiter, readLimiter } = require('../../middlewares/rateLimiter');
 const validate = require('../../middlewares/validate');
 const asyncHandler = require('../../utils/asyncHandler');
+const push = require('../../utils/push');
 const notificationService = require('./notification.service');
 
 const router = express.Router();
@@ -37,6 +38,47 @@ router.put('/:id/read', apiLimiter, validate(idParamSchema, 'params'), asyncHand
     return res.status(404).json({ message: 'Notification not found', code: 'NOTIFICATION_NOT_FOUND' });
   }
   return res.json(notification);
+}));
+
+// --- Push on this device (works while the site is closed) ---
+const subscriptionSchema = Joi.object({
+  endpoint: Joi.string().uri({ scheme: ['https'] }).max(1000).required(),
+  keys: Joi.object({
+    p256dh: Joi.string().max(200).required(),
+    auth: Joi.string().max(100).required(),
+  }).required(),
+  expirationTime: Joi.any().strip(),
+});
+const pushConfigured = (req, res, next) => (push.configured()
+  ? next()
+  : res.status(503).json({ message: 'Push notifications are not set up on the server', code: 'PUSH_NOT_CONFIGURED' }));
+
+// { public_key }: null when push is not set up on the server.
+router.get('/push/key', readLimiter, (req, res) => res.json({ data: { public_key: push.publicKey() } }));
+
+router.post('/push/subscriptions', apiLimiter, pushConfigured, validate(subscriptionSchema), asyncHandler(async (req, res) => {
+  await push.subscribe(req.user, req.body, req.get('user-agent'));
+  return res.status(201).json({ data: { subscribed: true } });
+}));
+
+router.delete('/push/subscriptions', apiLimiter, validate(Joi.object({ endpoint: Joi.string().max(1000).required() })),
+  asyncHandler(async (req, res) => {
+    await push.unsubscribe(req.user, req.body.endpoint);
+    return res.json({ data: { subscribed: false } });
+  }));
+
+// Sends a test notification to every device of the caller.
+router.post('/push/test', apiLimiter, pushConfigured, asyncHandler(async (req, res) => {
+  const { sent } = await push.sendToRecipients([{
+    userId: req.user.id,
+    userRole: req.user.role,
+    type: 'PUSH_TEST',
+    title: 'إشعار تجربة من كيورفي',
+    body: 'الإشعارات تعمل على هذا الجهاز.',
+    data: {},
+  }]);
+  if (!sent) return res.status(409).json({ message: 'No device has notifications turned on', code: 'PUSH_NO_DEVICE' });
+  return res.json({ data: { sent } });
 }));
 
 router.delete('/:id', apiLimiter, validate(idParamSchema, 'params'), asyncHandler(async (req, res) => {

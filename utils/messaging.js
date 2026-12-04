@@ -1,6 +1,7 @@
 /**
- * The two messages Curevie sends to patients: the phone verification code, and "we received your order"
- * with the order number and tracking link.
+ * The messages Curevie sends: to patients, the phone verification code and "we received your order" with the
+ * order number and tracking link; to the admin's own number (setting admin.alerts), an alert when a patient asks
+ * for help with an ID that was not accepted.
  *
  * Order of channels: the admin's primary WhatsApp (setting whatsapp.primary: QR or OFFICIAL), then the other
  * WhatsApp if it is connected, then SMS when configured, otherwise the "log" driver (nothing leaves the
@@ -37,10 +38,16 @@ function canDeliver() {
 }
 
 /** Plain-text messages (QR and SMS). The official account uses its approved templates instead. */
+const TEXTS = {
+  PHONE_CODE: (p) => `رمز التحقق من كيورفي: ${p.code}\nصالح لمدة 10 دقائق. لا تشارك هذا الرمز مع أحد.`,
+  ORDER_TRACKING: (p) => `كيورفي: استلمنا طلبك رقم #${p.reference}.\nتابع طلبك من هنا: ${p.link}`,
+  ADMIN_ALERT: (p) => `تنبيه من كيورفي: ${p.name} طلب مساعدة في التحقق من الهوية.\nرقم الهاتف: ${p.phone}\nافتح لوحة الإدارة ثم رسائل التواصل للمراجعة.`,
+};
+const KINDS = Object.freeze(Object.keys(TEXTS));
+
 function textFor(kind, params) {
-  return kind === 'PHONE_CODE'
-    ? `رمز التحقق من كيورفي: ${params.code}\nصالح لمدة 10 دقائق. لا تشارك هذا الرمز مع أحد.`
-    : `كيورفي: استلمنا طلبك رقم #${params.reference}.\nتابع طلبك من هنا: ${params.link}`;
+  if (!TEXTS[kind]) throw new Error(`UNKNOWN_MESSAGE_KIND ${kind}`);
+  return TEXTS[kind](params);
 }
 
 async function sendSms(to, kind, params) {
@@ -102,9 +109,9 @@ async function plan(kind, params, to, only) {
 
 /**
  * Sends one message; never throws. Returns { channel, provider, status } of the attempt that counted.
- * @param {'PHONE_CODE'|'ORDER_TRACKING'} kind
+ * @param {'PHONE_CODE'|'ORDER_TRACKING'|'ADMIN_ALERT'} kind
  * @param {string} phone      any format; normalised here
- * @param {{ code?, reference?, link? }} params
+ * @param {{ code?, reference?, link?, name?, phone? }} params
  * @param {{ caseId?, only?: 'QR'|'OFFICIAL' }} [context]  only: test one WhatsApp channel, no fallback
  */
 async function send(kind, phone, params, { caseId, only } = {}) {
@@ -173,4 +180,4 @@ async function init() {
   await qr.resumeOnBoot();
 }
 
-module.exports = { init, send, canDeliver, normalizePhone, listForCase, list, primaryProvider };
+module.exports = { KINDS, init, send, canDeliver, normalizePhone, listForCase, list, primaryProvider };

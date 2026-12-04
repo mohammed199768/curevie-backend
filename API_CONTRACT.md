@@ -260,7 +260,7 @@ Provider object: `{ id, full_name, email, phone, type, is_active, is_available, 
 ## 6. Notifications & reports
 
 - `GET /notifications?page&limit&unread_only` → `{ data, pagination, unread_count }`; `PUT /notifications/read-all`; `PUT /notifications/:id/read`; `DELETE /notifications/:id`.
-  Notification `type`: `CASE_CREATED, CASE_ASSIGNED, CASE_UPDATED, CASE_COMPLETED, CASE_CANCELLED, CASE_CLOSED, APPOINTMENT_SCHEDULED, SERVICE_RATED, PAYMENT_RECEIVED, PAYMENT_PARTIAL, INVOICE_PAID, VIP_GRANTED, REPORT_PUBLISHED, CONTACT_MESSAGE, EARNINGS_PAID`; `data.case_id` links to the case.
+  Notification `type`: `CASE_CREATED, CASE_ASSIGNED, CASE_UPDATED, CASE_COMPLETED, CASE_CANCELLED, CASE_CLOSED, APPOINTMENT_SCHEDULED, SERVICE_RATED, PAYMENT_RECEIVED, PAYMENT_PARTIAL, INVOICE_PAID, VIP_GRANTED, REPORT_PUBLISHED, CONTACT_MESSAGE, EARNINGS_PAID, ID_CHECK_HELP`; `data.case_id` links to the case.
 - `GET /reports/cases/financial?period=daily|monthly|yearly&year&month&from=YYYY-MM-DD&to=YYYY-MM-DD` (admin) →
   `{ period, summary: { total_invoices, paid_invoices, partial_invoices, pending_invoices, cancelled_invoices, gross_revenue, net_revenue, pending_revenue, total_discounts, collected_revenue, payments_count }, cases: {...counts by status}, payment_methods, top_services: [{ service_name, item_type, service_kind, count, revenue }], daily_breakdown: [{ date, cases, revenue, collected }], case_register: [{ case_id, case_reference_number, case_service_id, invoice_id, provider_id, provider_name, patient_name, service_name, item_type, service_kind, amount, service_status, payment_status, ... }] }`.
   Dates are Amman local days; `collected_revenue` counts payments received in the window.
@@ -440,6 +440,53 @@ All routes: admin only, under `/whatsapp`.
 - Phone verification can be required (`PUT /settings/verification { require_phone: true }`) only while
   `can_deliver` is true; otherwise 400 `VALIDATION_ERROR` ("Configure WhatsApp or SMS before requiring phone
   verification...").
+
+---
+
+## 6d. Automatic ID check, "contact the admin", admin alerts, push notifications (2026-12-04)
+
+### ID check (patients and guests)
+- `POST /verification/id-document` multipart `file` (photo only: JPEG/PNG/WebP, else 400 `ID_PHOTO_REQUIRED`; guests may add
+  `full_name`). The photo's machine-readable lines (back of the Jordanian ID card, or the passport photo page) are read and
+  checked. Response 201 `{ data: { uploaded_at | id_document_token + expires_at, id_check: IdCheck } }` where
+  `IdCheck = { id, status, reasons: Reason[], contact_requested: boolean,
+               document: { document_type: ID_CARD|PASSPORT, given_names, surname, expiry_date } | null }`.
+  - `status`: `VERIFIED` (accepted) | `FAILED` (not accepted: retake the photo or contact the admin) | `UNCHECKED` (the reader
+    was unavailable; accepted, the admin can look) | `APPROVED` (accepted by an admin after failing).
+  - `Reason`: `NOT_AN_ID` (lines not found/unreadable), `INVALID_DOCUMENT` (numbers do not add up), `EXPIRED`,
+    `BIRTH_DATE_MISMATCH`, `SEX_MISMATCH` (patients: compared with the account when filled in), `NAME_MISMATCH` (only when the
+    name was typed in Latin letters), `UNDERAGE` (guests must be 18+).
+  - The photo is stored even when the check fails (the admin may need it).
+- `GET /verification/status` (patient) adds `id_document_accepted: boolean` and `id_check: IdCheck | null`.
+  Ordering with `require_id` needs `id_document_accepted` (uploads made before checks existed count as accepted).
+- Guest order with a FAILED upload while the ID is required → 403 `VERIFICATION_REQUIRED`,
+  `details: { missing: ['id_document'], id_check: 'FAILED' }`.
+- `POST /verification/id-check/contact` (patient token, or guest) body `{ note? }` for patients;
+  `{ id_document_token, name, phone, note? }` for guests (else 400 `VALIDATION_ERROR`). Only for a FAILED check (else 409
+  `ID_CHECK_NOT_FAILED`; none → 404 `ID_CHECK_NOT_FOUND`). → 201 `{ data: { sent: true, already_sent: false } }`, or 200
+  `{ data: { sent: false, already_sent: true } }` on a repeat. Effects: a contact message (`source: 'ID_CHECK'`), an admin
+  notification `ID_CHECK_HELP` (bell + push) and a WhatsApp alert to the admin number (setting `admin.alerts`).
+
+### Admin
+- `GET /contact` rows add `source: FORM|ID_CHECK`, `id_check_id`, `id_check: AdminIdCheck | null`; `email` can be null.
+  `AdminIdCheck = { id, status, reasons, contact_requested_at, reviewed_at, created_at, document_path, document_type,
+  document_number, national_number (10 digits or null), surname, given_names, nationality, issuing_state, birth_date,
+  expiry_date, sex }`.
+- `GET {document_path}` = `GET /verification/id-checks/:id/document` → the photo (404 `NOT_FOUND` when the patient replaced it).
+- `POST /verification/id-checks/:id/approve` → `{ data: AdminIdCheck }` (status APPROVED); 409 `ID_CHECK_NOT_FAILED` otherwise.
+- Admin CaseView `identity.id_check: AdminIdCheck | null` (guest: the upload sent with the order; patient: their current ID).
+- Setting `admin.alerts { whatsapp_phone }` (`PUT /settings/admin.alerts`, digits/+/spaces 7–20 or ''): the admin's own WhatsApp
+  number for alerts. Message kind `ADMIN_ALERT` in the WhatsApp log (`kind` filter accepts it). Official account template:
+  `curevie_admin_alert` (body `{{1}}` name, `{{2}}` phone).
+
+### Push notifications (any signed-in user; used by the admin panel)
+- `GET /notifications/push/key` → `{ data: { public_key: string | null } }` (null = push not set up on the server).
+- `POST /notifications/push/subscriptions` body = `PushSubscription.toJSON()` (`{ endpoint (https), keys: { p256dh, auth } }`)
+  → 201; 503 `PUSH_NOT_CONFIGURED` when the server has no keys.
+- `DELETE /notifications/push/subscriptions { endpoint }` → 200.
+- `POST /notifications/push/test` → `{ data: { sent } }`; 409 `PUSH_NO_DEVICE`; 503 `PUSH_NOT_CONFIGURED`.
+- Every stored notification is also pushed to the recipient's devices. Push payload (JSON):
+  `{ title, body, url, tag }`, `url` = panel path without language prefix: `/cases/:id`, `/contact` or `/notifications`.
 
 ---
 

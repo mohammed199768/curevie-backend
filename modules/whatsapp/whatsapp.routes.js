@@ -17,6 +17,7 @@ const SettingsRepository = require('../../repositories/SettingsRepository');
 const { authenticate, adminOnly } = require('../../middlewares/auth');
 const { apiLimiter, readLimiter } = require('../../middlewares/rateLimiter');
 const validate = require('../../middlewares/validate');
+const { phone } = require('../../utils/schemas');
 const { AppError } = require('../../middlewares/errorHandler');
 const asyncHandler = require('../../utils/asyncHandler');
 const { paginationMeta } = require('../../utils/pagination');
@@ -114,7 +115,7 @@ router.post(
   '/test',
   apiLimiter,
   validate(Joi.object({
-    phone: Joi.string().trim().pattern(/^[0-9+\-\s()]{7,20}$/).required(),
+    phone: phone.required(),
     provider: Joi.string().valid(...PROVIDERS),
   })),
   asyncHandler(async (req, res) => {
@@ -137,7 +138,7 @@ router.get(
     page: Joi.number().integer().min(1).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
     status: Joi.string().valid('SENT', 'DELIVERED', 'READ', 'FAILED', 'LOGGED'),
-    kind: Joi.string().valid('PHONE_CODE', 'ORDER_TRACKING'),
+    kind: Joi.string().valid(...messaging.KINDS),
     provider: Joi.string().valid('QR', 'OFFICIAL', 'LOG'),
   }), 'query'),
   asyncHandler(async (req, res) => {

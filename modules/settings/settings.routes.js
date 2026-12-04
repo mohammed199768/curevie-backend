@@ -17,12 +17,17 @@ const { apiLimiter, readLimiter } = require('../../middlewares/rateLimiter');
 const { AppError } = require('../../middlewares/errorHandler');
 const { audit } = require('../../utils/logger');
 const messaging = require('../../utils/messaging');
+const { phone } = require('../../utils/schemas');
 
 const router = express.Router();
 const settingsRepo = new SettingsRepository(pool);
 const PUBLIC_CACHE_KEY = 'settings:public';
 
 const SETTING_SCHEMAS = {
+  // The admin's own WhatsApp number: alerts such as "a patient needs help with their ID". Empty = no alert.
+  'admin.alerts': Joi.object({
+    whatsapp_phone: phone.allow('').required(),
+  }),
   'payments.cliq': Joi.object({
     enabled: Joi.boolean().required(),
     alias: Joi.string().trim().max(50).allow('').required(),

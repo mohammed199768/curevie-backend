@@ -23,6 +23,7 @@ const CASE_DETAIL_SELECT = `
     (p.id_document_key IS NOT NULL) AS patient_has_id_document,
     c.guest_phone_verified_at,
     (c.guest_id_document_key IS NOT NULL) AS guest_has_id_document,
+    c.guest_id_check_id,
     a.name_ar AS area_name_ar,
     a.name_en AS area_name_en,
     lp.full_name AS lead_provider_name

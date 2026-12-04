@@ -81,6 +81,20 @@ const strings = {
       declined_title: 'رفض المريض مبلغ التأمين',
       declined_body: 'تم إلغاء الطلب {caseRef}.',
     },
+    id_check: {
+      help_title: 'طلب مساعدة في التحقق من الهوية: {name}',
+      help_body: 'لم يتم قبول الهوية تلقائياً ({reasons}). رقم الهاتف: {phone}',
+      contact_message: 'طلب مساعدة في التحقق من الهوية.\nسبب عدم القبول: {reasons}{note}',
+      reasons: {
+        NOT_AN_ID: 'لم تُقرأ أسطر الهوية',
+        INVALID_DOCUMENT: 'أرقام الوثيقة غير صحيحة',
+        EXPIRED: 'الوثيقة منتهية',
+        BIRTH_DATE_MISMATCH: 'تاريخ الميلاد لا يطابق الحساب',
+        SEX_MISMATCH: 'الجنس لا يطابق الحساب',
+        NAME_MISMATCH: 'الاسم لا يطابق',
+        UNDERAGE: 'العمر أقل من 18 سنة',
+      },
+    },
     vip: {
       title: 'مبروك! أصبحت عضواً مميزاً',
       body: 'تم تفعيل عضويتك المميزة مع خصم {discount}% على جميع الطلبات.',

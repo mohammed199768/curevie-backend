@@ -16,6 +16,8 @@ process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-access-secret';
 process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test-refresh-secret';
 // No Redis in tests: the cache degrades to in-memory and socket.io runs on a single node.
 delete process.env.REDIS_URL;
+// No ID reading service unless a test starts its stand-in (empty, so a local .env cannot fill it in).
+process.env.IDCHECK_URL = '';
 
 const skip = !TEST_DATABASE_URL && 'TEST_DATABASE_URL is not set';
 
@@ -1213,14 +1215,17 @@ test('identity: ID document once per account, guests verify ID and phone per ord
     assert.deepEqual(refused.body.details.missing, ['id_document']);
     const uploaded = await api('POST', '/verification/id-document', { token: tokens.patient, form: fileForm(png, 'id.png', 'image/png') });
     assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
+    assert.equal(uploaded.body.data.id_check.status, 'UNCHECKED', 'no reading service configured: accepted, left for the admin');
     const status = (await api('GET', '/verification/status', { token: tokens.patient })).body.data;
     assert.equal(status.id_document_uploaded, true);
+    assert.equal(status.id_document_accepted, true);
     const ordered = await api('POST', '/cases', { token: tokens.patient, body: orderBody });
     assert.equal(ordered.status, 201, JSON.stringify(ordered.body));
     assert.equal('identity' in ordered.body.data, false, 'only admins see identity details');
     assert.equal('patient_has_id_document' in ordered.body.data.case, false);
     const adminOrder = (await api('GET', `/cases/${ordered.body.data.case.id}`, { token: tokens.admin })).body.data;
     assert.equal(adminOrder.identity.id_document_path, `/verification/id-documents/patients/${ids.patient}`);
+    assert.equal(adminOrder.identity.id_check.status, 'UNCHECKED');
     assert.equal((await api('GET', adminOrder.identity.id_document_path, { token: tokens.admin })).status, 200);
     assert.equal((await api('GET', adminOrder.identity.id_document_path, { token: tokens.patient })).status, 403);
     const messages = (await api('GET', adminOrder.identity.messages_path, { token: tokens.admin })).body.data;
@@ -1275,6 +1280,147 @@ test('identity: ID document once per account, guests verify ID and phone per ord
     }
   } finally {
     await setRules({ require_id: false, require_phone: false });
+  }
+});
+
+test('automatic ID check: a rejected ID blocks ordering, the patient asks the admin, the admin approves', { skip }, async () => {
+  const { td1, startFakeReader } = require('./helpers/mrz');
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  // The stand-in reader answers by the file's first byte: the test chooses which ID is "photographed".
+  let answer = null;
+  const reader = await startFakeReader(() => answer);
+  process.env.IDCHECK_URL = reader.url;
+  const setRules = (value) => pool.query("UPDATE app_settings SET value = $1::jsonb WHERE key = 'verification'", [JSON.stringify(value)]);
+  await setRules({ require_id: true, require_phone: false });
+  await pool.query("UPDATE patients SET date_of_birth = '1990-01-15', gender = 'male' WHERE id = $1", [ids.patient]);
+  const matching = td1({ surname: 'ONE', given: 'PATIENT', birth: '900115', sex: 'M' }).join('\n');
+  const orderBody = { area_id: ids.area, items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }], recipient_gender: 'MALE', recipient_age_group: 'ADULT' };
+  try {
+    assert.equal((await api('PUT', '/settings/admin.alerts', { token: tokens.admin, body: { whatsapp_phone: '0791112222' } })).status, 200);
+
+    // Not an ID at all.
+    answer = { found: false, mrz_text: null };
+    const notId = await api('POST', '/verification/id-document', { token: tokens.patient, form: fileForm(png, 'cat.png', 'image/png') });
+    assert.equal(notId.status, 201, JSON.stringify(notId.body));
+    assert.deepEqual([notId.body.data.id_check.status, notId.body.data.id_check.reasons], ['FAILED', ['NOT_AN_ID']]);
+    assert.equal((await api('POST', '/verification/id-document', { token: tokens.patient, form: fileForm(MINIMAL_PDF, 'id.pdf', 'application/pdf') })).body.code,
+      'ID_PHOTO_REQUIRED', 'the ID must be a photo');
+
+    // An ID with another birth date: refused, and ordering stops.
+    answer = { found: true, mrz_text: td1({ surname: 'ONE', given: 'PATIENT', birth: '910115' }).join('\n') };
+    const wrongPerson = await api('POST', '/verification/id-document', { token: tokens.patient, form: fileForm(png, 'id.png', 'image/png') });
+    assert.deepEqual(wrongPerson.body.data.id_check.reasons, ['BIRTH_DATE_MISMATCH']);
+    const status = (await api('GET', '/verification/status', { token: tokens.patient })).body.data;
+    assert.equal(status.id_document_uploaded, true);
+    assert.equal(status.id_document_accepted, false);
+    assert.equal(status.id_check.status, 'FAILED');
+    const refused = await api('POST', '/cases', { token: tokens.patient, body: orderBody });
+    assert.equal(refused.status, 403);
+    assert.deepEqual(refused.body.details.missing, ['id_document']);
+
+    // "Contact the admin": once; lands in contact messages with the check, notifies admins, WhatsApp alert.
+    const contact = await api('POST', '/verification/id-check/contact', { token: tokens.patient, body: { note: 'هذه هويتي' } });
+    assert.equal(contact.status, 201, JSON.stringify(contact.body));
+    assert.deepEqual(contact.body.data, { sent: true, already_sent: false });
+    const again = await api('POST', '/verification/id-check/contact', { token: tokens.patient, body: {} });
+    assert.deepEqual(again.body.data, { sent: false, already_sent: true }, 'a second press sends nothing');
+    const inbox = (await api('GET', '/contact', { token: tokens.admin })).body.data;
+    const help = inbox.find((m) => m.source === 'ID_CHECK');
+    assert.ok(help, 'the request is in the admin contact messages');
+    assert.equal(help.name, 'Patient One');
+    assert.equal(help.email, null);
+    assert.match(help.message, /تاريخ الميلاد/);
+    assert.equal(help.id_check.status, 'FAILED');
+    assert.equal(help.id_check.birth_date, '1991-01-15', 'the admin sees what was read');
+    assert.equal(help.id_check.national_number, '9871234567');
+    assert.equal((await api('GET', help.id_check.document_path, { token: tokens.admin })).status, 200, 'the admin opens the photo');
+    assert.equal((await api('GET', help.id_check.document_path, { token: tokens.patient })).status, 403);
+    await new Promise((resolve) => setTimeout(resolve, 100)); // notifications are sent after the response
+    const bell = await pool.query("SELECT COUNT(*)::int AS n FROM notifications WHERE type = 'ID_CHECK_HELP'");
+    assert.ok(bell.rows[0].n >= 1, 'admins are notified');
+    const alert = await pool.query("SELECT recipient, status FROM outbound_messages WHERE kind = 'ADMIN_ALERT' ORDER BY created_at DESC LIMIT 1");
+    assert.deepEqual(alert.rows[0], { recipient: '962791112222', status: 'LOGGED' }, 'WhatsApp alert to the admin number (log driver here)');
+
+    // The admin approves: ordering works; approving twice is refused; patients cannot approve.
+    assert.equal((await api('POST', `/verification/id-checks/${help.id_check.id}/approve`, { token: tokens.patient })).status, 403);
+    const approved = await api('POST', `/verification/id-checks/${help.id_check.id}/approve`, { token: tokens.admin });
+    assert.equal(approved.status, 200, JSON.stringify(approved.body));
+    assert.equal(approved.body.data.status, 'APPROVED');
+    assert.equal((await api('POST', `/verification/id-checks/${help.id_check.id}/approve`, { token: tokens.admin })).body.code, 'ID_CHECK_NOT_FAILED');
+    const ordered = await api('POST', '/cases', { token: tokens.patient, body: orderBody });
+    assert.equal(ordered.status, 201, JSON.stringify(ordered.body));
+
+    // A matching ID is verified straight away; asking the admin about it is refused.
+    answer = { found: true, mrz_text: matching };
+    const good = await api('POST', '/verification/id-document', { token: tokens.patient, form: fileForm(png, 'id.png', 'image/png') });
+    assert.equal(good.body.data.id_check.status, 'VERIFIED', JSON.stringify(good.body.data.id_check));
+    assert.equal(good.body.data.id_check.document.given_names, 'PATIENT');
+    assert.equal((await api('POST', '/verification/id-check/contact', { token: tokens.patient, body: {} })).body.code, 'ID_CHECK_NOT_FAILED');
+    assert.equal((await api('GET', help.id_check.document_path, { token: tokens.admin })).status, 404, 'the replaced photo is gone');
+
+    // Guests: an under-18 ID is refused at ordering; the guest can ask the admin with name and phone.
+    const guestBody = {
+      guest_name: 'Young Guest', guest_phone: '0781113344', address: 'Abdoun, building 9', area_id: ids.area,
+      items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }], recipient_gender: 'FEMALE', recipient_age_group: 'ADULT',
+    };
+    answer = { found: true, mrz_text: td1({ birth: '120101' }).join('\n') };
+    const minor = await api('POST', '/verification/id-document', { form: fileForm(png, 'id.png', 'image/png', { full_name: 'Young Guest' }) });
+    assert.deepEqual(minor.body.data.id_check.reasons, ['NAME_MISMATCH', 'UNDERAGE'], 'the name the guest typed is compared too');
+    const token = minor.body.data.id_document_token;
+    const blockedGuest = await api('POST', '/cases/public', { body: { ...guestBody, id_document_token: token } });
+    assert.equal(blockedGuest.status, 403);
+    assert.equal(blockedGuest.body.details.id_check, 'FAILED');
+    assert.equal((await api('POST', '/verification/id-check/contact', { body: { id_document_token: token } })).body.code,
+      'VALIDATION_ERROR', 'guests give their name and phone');
+    const guestHelp = await api('POST', '/verification/id-check/contact', {
+      body: { id_document_token: token, name: 'Young Guest', phone: '0781113344' },
+    });
+    assert.equal(guestHelp.status, 201, JSON.stringify(guestHelp.body));
+    const guestCheckId = (await pool.query('SELECT id FROM id_checks WHERE upload_id = $1', [token])).rows[0].id;
+    await api('POST', `/verification/id-checks/${guestCheckId}/approve`, { token: tokens.admin });
+    const guestOrder = await api('POST', '/cases/public', { body: { ...guestBody, id_document_token: token } });
+    assert.equal(guestOrder.status, 201, JSON.stringify(guestOrder.body));
+    const guestCase = (await pool.query('SELECT id, guest_id_check_id FROM cases WHERE guest_name = $1', ['Young Guest'])).rows[0];
+    assert.equal(guestCase.guest_id_check_id, guestCheckId);
+    const guestAdmin = (await api('GET', `/cases/${guestCase.id}`, { token: tokens.admin })).body.data;
+    assert.equal(guestAdmin.identity.id_check.status, 'APPROVED');
+
+    for (const caseId of [ordered.body.data.case.id, guestCase.id]) {
+      await api('POST', `/cases/${caseId}/cancel`, { token: tokens.admin, body: {} });
+    }
+  } finally {
+    delete process.env.IDCHECK_URL;
+    await reader.close();
+    await setRules({ require_id: false, require_phone: false });
+  }
+});
+
+test('push notifications: device subscription needs the server keys, test push needs a device', { skip }, async () => {
+  const subscription = { endpoint: 'https://push.example.test/device-1', keys: { p256dh: 'BPublicKeyOfTheDevice', auth: 'authsecret' } };
+  delete process.env.VAPID_PUBLIC_KEY;
+  assert.deepEqual((await api('GET', '/notifications/push/key', { token: tokens.admin })).body.data, { public_key: null });
+  assert.equal((await api('POST', '/notifications/push/subscriptions', { token: tokens.admin, body: subscription })).body.code, 'PUSH_NOT_CONFIGURED');
+  const webpush = require('web-push');
+  const keys = webpush.generateVAPIDKeys();
+  process.env.VAPID_PUBLIC_KEY = keys.publicKey;
+  process.env.VAPID_PRIVATE_KEY = keys.privateKey;
+  try {
+    assert.equal((await api('GET', '/notifications/push/key', { token: tokens.admin })).body.data.public_key, keys.publicKey);
+    assert.equal((await api('POST', '/notifications/push/test', { token: tokens.admin })).body.code, 'PUSH_NO_DEVICE');
+    assert.equal((await api('POST', '/notifications/push/subscriptions', { token: tokens.admin, body: { ...subscription, endpoint: 'http://insecure' } })).status, 400);
+    assert.equal((await api('POST', '/notifications/push/subscriptions', { token: tokens.admin, body: subscription })).status, 201);
+    assert.equal((await api('POST', '/notifications/push/subscriptions', { token: tokens.admin, body: subscription })).status, 201, 'saving again is fine');
+    const rows = await pool.query('SELECT user_id, user_role FROM push_subscriptions WHERE endpoint = $1', [subscription.endpoint]);
+    assert.equal(rows.rowCount, 1);
+    assert.equal(rows.rows[0].user_role, 'ADMIN');
+    assert.equal((await api('DELETE', '/notifications/push/subscriptions', { token: tokens.admin, body: { endpoint: subscription.endpoint } })).status, 200);
+    assert.equal((await pool.query('SELECT 1 FROM push_subscriptions WHERE endpoint = $1', [subscription.endpoint])).rowCount, 0);
+  } finally {
+    delete process.env.VAPID_PUBLIC_KEY;
+    delete process.env.VAPID_PRIVATE_KEY;
   }
 });
 
