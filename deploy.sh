@@ -56,6 +56,9 @@ for i in $(seq 1 30); do
   # Checked inside the container: port 80 only answers with a redirect to HTTPS.
   if docker compose exec -T backend wget -qO- http://localhost:5000/api/v1/health > /dev/null 2>&1; then
     echo "==> Healthy"
+    # nginx keeps the address it looked up for "backend"; a recreated container can get a new one.
+    echo "==> Reloading nginx so it reaches the new backend..."
+    docker compose exec -T nginx nginx -s reload
     docker compose ps
     exit 0
   fi
