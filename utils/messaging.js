@@ -1,22 +1,24 @@
 /**
- * The two messages Curevie sends to patients: the phone verification code, and the order tracking
- * link. WhatsApp first, SMS when WhatsApp fails or is not configured, otherwise the "log" driver
- * (nothing leaves the server; the message is written to the log and to outbound_messages).
+ * The two messages Curevie sends to patients: the phone verification code, and "we received your order"
+ * with the order number and tracking link.
  *
- * WhatsApp (Meta WhatsApp Cloud API), env:
- *   WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID
- *   WHATSAPP_TEMPLATE_CODE      approved AUTHENTICATION template with the code (default curevie_code)
- *   WHATSAPP_TEMPLATE_TRACKING  approved UTILITY template: {{1}} order number, {{2}} link (default curevie_order_link)
- *   WHATSAPP_TEMPLATE_LANG      template language (default ar)
- * SMS (any HTTP gateway that accepts JSON { to, from, text } with a Bearer key), env:
- *   SMS_API_URL, SMS_API_KEY, SMS_SENDER_ID
- *   Adjust sendSms() to the provider chosen (Jordanian gateways differ in field names).
+ * Order of channels: the admin's primary WhatsApp (setting whatsapp.primary: QR or OFFICIAL), then the other
+ * WhatsApp if it is connected, then SMS when configured, otherwise the "log" driver (nothing leaves the
+ * server; the message is written to the log and to outbound_messages).
+ *   QR       utils/whatsapp/qr.js        company number linked from the admin by scanning a QR code
+ *   OFFICIAL utils/whatsapp/official.js  Meta account; approved templates
+ *   SMS      any HTTP gateway that accepts JSON { to, from, text } with a Bearer key: SMS_API_URL,
+ *            SMS_API_KEY, SMS_SENDER_ID (adjust sendSms() to the provider chosen)
+ * Every attempt is recorded in outbound_messages (QR also records delivered / read receipts).
  */
 const pool = require('../config/db');
 const { logger } = require('./logger');
+const SettingsRepository = require('../repositories/SettingsRepository');
+const qr = require('./whatsapp/qr');
+const official = require('./whatsapp/official');
 
-const GRAPH_API = 'https://graph.facebook.com/v21.0';
 const TIMEOUT_MS = 8000;
+const settingsRepo = new SettingsRepository(pool);
 
 /** Jordanian numbers in international form without "+": 0791234567 -> 962791234567. */
 function normalizePhone(value) {
@@ -27,137 +29,148 @@ function normalizePhone(value) {
   return digits;
 }
 
-const whatsappConfigured = () => Boolean(process.env.WHATSAPP_TOKEN && process.env.WHATSAPP_PHONE_NUMBER_ID);
 const smsConfigured = () => Boolean(process.env.SMS_API_URL && process.env.SMS_API_KEY);
 
 /** True when a real channel exists, i.e. phone codes can actually reach people. */
 function canDeliver() {
-  return whatsappConfigured() || smsConfigured();
+  return qr.isConnected() || official.isConnected() || smsConfigured();
 }
 
-async function postJson(url, body, headers) {
+/** Plain-text messages (QR and SMS). The official account uses its approved templates instead. */
+function textFor(kind, params) {
+  return kind === 'PHONE_CODE'
+    ? `رمز التحقق من كيورفي: ${params.code}\nصالح لمدة 10 دقائق. لا تشارك هذا الرمز مع أحد.`
+    : `كيورفي: استلمنا طلبك رقم #${params.reference}.\nتابع طلبك من هنا: ${params.link}`;
+}
+
+async function sendSms(to, kind, params) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(process.env.SMS_API_URL, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...headers },
-      body: JSON.stringify(body),
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${process.env.SMS_API_KEY}` },
+      body: JSON.stringify({ to, from: process.env.SMS_SENDER_ID || 'Curevie', text: textFor(kind, params) }),
       signal: controller.signal,
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data?.error?.message || `HTTP ${res.status}`);
-    return data;
+    return data?.id || data?.message_id || null;
   } finally {
     clearTimeout(timer);
   }
 }
 
-function whatsappPayload(to, kind, params) {
-  const language = { code: process.env.WHATSAPP_TEMPLATE_LANG || 'ar' };
-  if (kind === 'PHONE_CODE') {
-    // Authentication templates take the code in the body and in the copy-code button.
-    return {
-      messaging_product: 'whatsapp',
-      to,
-      type: 'template',
-      template: {
-        name: process.env.WHATSAPP_TEMPLATE_CODE || 'curevie_code',
-        language,
-        components: [
-          { type: 'body', parameters: [{ type: 'text', text: params.code }] },
-          { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: params.code }] },
-        ],
-      },
-    };
-  }
-  return {
-    messaging_product: 'whatsapp',
-    to,
-    type: 'template',
-    template: {
-      name: process.env.WHATSAPP_TEMPLATE_TRACKING || 'curevie_order_link',
-      language,
-      components: [{
-        type: 'body',
-        parameters: [{ type: 'text', text: params.reference }, { type: 'text', text: params.link }],
-      }],
-    },
-  };
-}
-
-function smsText(kind, params) {
-  return kind === 'PHONE_CODE'
-    ? `رمز التحقق من كيورفي: ${params.code}. صالح لمدة 10 دقائق.`
-    : `طلبك من كيورفي #${params.reference} تم استلامه. تابع طلبك من هنا: ${params.link}`;
-}
-
-async function sendWhatsapp(to, kind, params) {
-  const data = await postJson(
-    `${GRAPH_API}/${process.env.WHATSAPP_PHONE_NUMBER_ID}/messages`,
-    whatsappPayload(to, kind, params),
-    { Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}` }
-  );
-  return data?.messages?.[0]?.id || null;
-}
-
-async function sendSms(to, kind, params) {
-  const data = await postJson(
-    process.env.SMS_API_URL,
-    { to, from: process.env.SMS_SENDER_ID || 'Curevie', text: smsText(kind, params) },
-    { Authorization: `Bearer ${process.env.SMS_API_KEY}` }
-  );
-  return data?.id || data?.message_id || null;
-}
-
 async function record(entry) {
   await pool.query(
-    `INSERT INTO outbound_messages (kind, channel, recipient, status, provider_message_id, error, case_id)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-    [entry.kind, entry.channel, entry.recipient, entry.status, entry.providerMessageId || null,
+    `INSERT INTO outbound_messages (kind, channel, provider, recipient, status, provider_message_id, error, case_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    [entry.kind, entry.channel, entry.provider || null, entry.recipient, entry.status, entry.providerMessageId || null,
       entry.error ? String(entry.error).slice(0, 1000) : null, entry.caseId || null]
   ).catch((err) => logger.warn('MESSAGE_LOG_FAILED', { message: err.message }));
 }
 
+// QR delivery receipts move the logged message forward (never backwards: READ beats DELIVERED).
+qr.onReceipt((providerMessageId, status) => {
+  pool.query(
+    `UPDATE outbound_messages SET status = $2, status_updated_at = NOW()
+     WHERE provider_message_id = $1 AND (status = 'SENT' OR (status = 'DELIVERED' AND $2 = 'READ'))`,
+    [providerMessageId, status]
+  ).catch((err) => logger.warn('MESSAGE_RECEIPT_FAILED', { message: err.message }));
+});
+
+async function primaryProvider() {
+  const value = await settingsRepo.get('whatsapp.primary').catch(() => null);
+  return value?.provider === 'OFFICIAL' ? 'OFFICIAL' : 'QR';
+}
+
+/** The channels to try, in order, for one message. */
+async function plan(kind, params, to, only) {
+  const whatsapp = {
+    QR: qr.isConnected() && { channel: 'WHATSAPP', provider: 'QR', run: () => qr.sendText(to, textFor(kind, params)) },
+    OFFICIAL: official.isConnected() && { channel: 'WHATSAPP', provider: 'OFFICIAL', run: () => official.send(kind, to, params) },
+  };
+  if (only) return [whatsapp[only]].filter(Boolean);
+  const primary = await primaryProvider();
+  const secondary = primary === 'QR' ? 'OFFICIAL' : 'QR';
+  return [
+    whatsapp[primary],
+    whatsapp[secondary],
+    smsConfigured() && { channel: 'SMS', provider: null, run: () => sendSms(to, kind, params) },
+  ].filter(Boolean);
+}
+
 /**
- * Sends one message; never throws. Returns { channel, status } of the attempt that counted.
+ * Sends one message; never throws. Returns { channel, provider, status } of the attempt that counted.
  * @param {'PHONE_CODE'|'ORDER_TRACKING'} kind
  * @param {string} phone      any format; normalised here
  * @param {{ code?, reference?, link? }} params
- * @param {{ caseId? }} [context]
+ * @param {{ caseId?, only?: 'QR'|'OFFICIAL' }} [context]  only: test one WhatsApp channel, no fallback
  */
-async function send(kind, phone, params, { caseId } = {}) {
+async function send(kind, phone, params, { caseId, only } = {}) {
   const to = normalizePhone(phone);
-  const attempts = [
-    whatsappConfigured() && { channel: 'WHATSAPP', run: () => sendWhatsapp(to, kind, params) },
-    smsConfigured() && { channel: 'SMS', run: () => sendSms(to, kind, params) },
-  ].filter(Boolean);
+  const attempts = await plan(kind, params, to, only);
 
   for (const attempt of attempts) {
     try {
       const providerMessageId = await attempt.run();
-      await record({ kind, channel: attempt.channel, recipient: to, status: 'SENT', providerMessageId, caseId });
-      return { channel: attempt.channel, status: 'SENT' };
+      await record({ kind, channel: attempt.channel, provider: attempt.provider, recipient: to, status: 'SENT', providerMessageId, caseId });
+      return { channel: attempt.channel, provider: attempt.provider, status: 'SENT' };
     } catch (err) {
-      logger.warn('MESSAGE_SEND_FAILED', { kind, channel: attempt.channel, message: err.message });
-      await record({ kind, channel: attempt.channel, recipient: to, status: 'FAILED', error: err.message, caseId });
+      logger.warn('MESSAGE_SEND_FAILED', { kind, channel: attempt.channel, provider: attempt.provider, message: err.message });
+      await record({ kind, channel: attempt.channel, provider: attempt.provider, recipient: to, status: 'FAILED', error: err.message, caseId });
     }
   }
 
-  if (attempts.length) return { channel: attempts[attempts.length - 1].channel, status: 'FAILED' };
-  // No provider configured: the code is never written to the log.
+  if (attempts.length) {
+    const last = attempts[attempts.length - 1];
+    return { channel: last.channel, provider: last.provider, status: 'FAILED' };
+  }
+  // No channel available: the code itself is never written to the log.
   logger.info('MESSAGE_LOGGED', { kind, to, reference: params.reference, link: params.link });
   await record({ kind, channel: 'LOG', recipient: to, status: 'LOGGED', caseId });
-  return { channel: 'LOG', status: 'LOGGED' };
+  return { channel: 'LOG', provider: null, status: 'LOGGED' };
 }
 
 async function listForCase(caseId) {
   const { rows } = await pool.query(
-    `SELECT id, kind, channel, recipient, status, error, created_at
+    `SELECT id, kind, channel, provider, recipient, status, error, created_at, status_updated_at
      FROM outbound_messages WHERE case_id = $1 ORDER BY created_at DESC`,
     [caseId]
   );
   return rows;
 }
 
-module.exports = { send, canDeliver, normalizePhone, listForCase };
+/** All messages, newest first, for the admin WhatsApp page. */
+async function list({ status, kind, provider } = {}, { limit = 20, offset = 0 } = {}) {
+  const params = [];
+  const where = [];
+  const add = (value) => {
+    params.push(value);
+    return `$${params.length}`;
+  };
+  if (status) where.push(`m.status = ${add(status)}`);
+  if (kind) where.push(`m.kind = ${add(kind)}`);
+  if (provider) where.push(provider === 'LOG' ? "m.channel = 'LOG'" : `m.provider = ${add(provider)}`);
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+  const countParams = [...params];
+  const [rows, count] = await Promise.all([
+    pool.query(
+      `SELECT m.id, m.kind, m.channel, m.provider, m.recipient, m.status, m.error, m.created_at, m.status_updated_at,
+              m.case_id, c.reference_number AS case_reference_number
+       FROM outbound_messages m LEFT JOIN cases c ON c.id = m.case_id
+       ${whereSql} ORDER BY m.created_at DESC LIMIT ${add(limit)} OFFSET ${add(offset)}`,
+      params
+    ),
+    pool.query(`SELECT COUNT(*)::int AS total FROM outbound_messages m ${whereSql}`, countParams),
+  ]);
+  return { data: rows.rows, total: count.rows[0].total };
+}
+
+/** Called once on boot: loads the official account and resumes the QR link. */
+async function init() {
+  await official.init();
+  await qr.resumeOnBoot();
+}
+
+module.exports = { init, send, canDeliver, normalizePhone, listForCase, list, primaryProvider };

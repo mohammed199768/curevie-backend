@@ -27,8 +27,10 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --chown=node:node . .
 
-RUN mkdir -p /app/logs /app/uploads/private /app/assets \
- && chown -R node:node /app/logs /app/uploads /app/assets
+# data/whatsapp-session holds the QR-linked WhatsApp login (a volume); only the app user may read it.
+RUN mkdir -p /app/logs /app/uploads/private /app/assets /app/data/whatsapp-session \
+ && chown -R node:node /app/logs /app/uploads /app/assets /app/data \
+ && chmod 700 /app/data/whatsapp-session
 
 USER node
 

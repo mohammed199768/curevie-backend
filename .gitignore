@@ -18,3 +18,5 @@ check_*.js
 collect_code.js
 seed_output.log
 backups/
+# WhatsApp session (QR link): secret login files, never committed
+data/

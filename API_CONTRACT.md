@@ -402,6 +402,47 @@ A payout notifies the provider (`EARNINGS_PAID`) and emits `earnings:updated` to
 
 ---
 
+## 6c. WhatsApp channels (admin) (2026-12-04)
+
+Two channels can send the patient messages (phone code; "we received your order" with the order number and
+tracking link):
+- `QR` — the company number linked by scanning a QR code from the admin (WhatsApp → Linked devices). Plain text.
+- `OFFICIAL` — the official WhatsApp (Meta) account; uses Meta-approved templates.
+The admin picks the primary one; if it fails the other one tries, then SMS (if configured), else the message
+is only recorded (`LOG`). Every attempt is in the message log. In visible UI text, call them "ربط بالـ QR" and
+"واتساب الرسمي (Meta)" — never "API".
+
+All routes: admin only, under `/whatsapp`.
+- `GET /whatsapp/status` → `{ data: Status }` where
+  `Status = { primary: 'QR'|'OFFICIAL', can_deliver: boolean, sms_configured: boolean,
+    qr: { status: DISCONNECTED|CONNECTING|QR|CONNECTED|ERROR, qr_data_url: string|null (PNG data URL, only while
+          status = QR), qr_expires_in: seconds|null, phone_number, account_name,
+          last_error: null|QR_EXPIRED|LOGGED_OUT|CONNECTION_REPLACED|SESSION_REJECTED|CONNECTION_UNSTABLE },
+    official: { status: DISCONNECTED|CONNECTED|ERROR, phone_number, account_name, phone_number_id, waba_id,
+          has_token, template_code, template_order, language, from_environment, last_error } }`.
+  While linking, poll this every 2 s; show `qr_data_url` as an image with the countdown `qr_expires_in`.
+  A new QR replaces the old one every ~20 s (first one lasts 60 s); after ~2 minutes without a scan linking
+  stops with `last_error = QR_EXPIRED` (offer "show a new code").
+- `POST /whatsapp/qr/connect { fresh?: boolean }` → `{ data: Status }` (waits up to ~8 s for the first QR).
+  `fresh: true` forgets the saved login first (use it to link a different number).
+- `POST /whatsapp/qr/disconnect` → `{ data: Status }` (unlinks on WhatsApp too).
+- `PUT /whatsapp/official { phone_number_id, access_token?, waba_id?, template_code?, template_order?, language? }`
+  → `{ data: Status }`. The details are checked with Meta before saving; 400 `OFFICIAL_REJECTED` (message says
+  why) or `TOKEN_REQUIRED` (first save). The token is never returned (`has_token`); leave it empty to keep it.
+- `DELETE /whatsapp/official` → `{ data: Status }`.
+- `PUT /whatsapp/primary { provider: QR|OFFICIAL }` → `{ data: Status }`.
+- `POST /whatsapp/test { phone, provider? }` → `{ data: { channel, provider, status } }`. With `provider` the
+  test uses only that channel and fails with 502 `TEST_NOT_SENT` when it cannot send.
+- `GET /whatsapp/messages?page&limit&status&kind&provider` → `{ data: [{ id, kind: PHONE_CODE|ORDER_TRACKING,
+  channel: WHATSAPP|SMS|LOG, provider: QR|OFFICIAL|null, recipient, status: SENT|DELIVERED|READ|FAILED|LOGGED,
+  error, created_at, status_updated_at, case_id, case_reference_number }], pagination }`. Codes are never stored.
+  Filters: `status`, `kind`, `provider` = QR | OFFICIAL | LOG (LOG = messages that were only recorded).
+- Phone verification can be required (`PUT /settings/verification { require_phone: true }`) only while
+  `can_deliver` is true; otherwise 400 `VALIDATION_ERROR` ("Configure WhatsApp or SMS before requiring phone
+  verification...").
+
+---
+
 ## 7. Real-time (socket.io)
 
 Connect to the API origin (`https://api.curevie.net`, path `/socket.io`) with `auth: { token: <access token> }`.

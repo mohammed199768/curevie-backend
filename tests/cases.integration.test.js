@@ -1278,6 +1278,42 @@ test('identity: ID document once per account, guests verify ID and phone per ord
   }
 });
 
+test('admin WhatsApp page: status, primary channel, test message and message log', { skip }, async () => {
+  assert.equal((await api('GET', '/whatsapp/status', { token: tokens.patient })).status, 403, 'admins only');
+  const status = await api('GET', '/whatsapp/status', { token: tokens.admin });
+  assert.equal(status.status, 200, JSON.stringify(status.body));
+  assert.equal(status.body.data.primary, 'QR');
+  assert.equal(status.body.data.qr.status, 'DISCONNECTED');
+  assert.equal(status.body.data.qr.qr_data_url, null);
+  assert.equal(status.body.data.official.status, 'DISCONNECTED');
+  assert.equal(status.body.data.official.template_code, 'curevie_code');
+  assert.equal(status.body.data.can_deliver, false);
+
+  const primary = await api('PUT', '/whatsapp/primary', { token: tokens.admin, body: { provider: 'OFFICIAL' } });
+  assert.equal(primary.body.data.primary, 'OFFICIAL');
+  assert.equal((await api('PUT', '/whatsapp/primary', { token: tokens.admin, body: { provider: 'SMS' } })).status, 400);
+  await api('PUT', '/whatsapp/primary', { token: tokens.admin, body: { provider: 'QR' } });
+
+  const badOfficial = await api('PUT', '/whatsapp/official', { token: tokens.admin, body: { phone_number_id: 'abc' } });
+  assert.equal(badOfficial.status, 400);
+  const noToken = await api('PUT', '/whatsapp/official', { token: tokens.admin, body: { phone_number_id: '1234567890' } });
+  assert.equal(noToken.body.code, 'TOKEN_REQUIRED', 'the first save needs the access token');
+
+  const fromQr = await api('POST', '/whatsapp/test', { token: tokens.admin, body: { phone: '0791234567', provider: 'QR' } });
+  assert.equal(fromQr.body.code, 'TEST_NOT_SENT', 'a channel that is not linked cannot send the test');
+  const anyChannel = await api('POST', '/whatsapp/test', { token: tokens.admin, body: { phone: '0791234567' } });
+  assert.equal(anyChannel.status, 200);
+  assert.equal(anyChannel.body.data.status, 'LOGGED', 'with nothing linked the message is only recorded');
+
+  const log = await api('GET', '/whatsapp/messages?limit=5', { token: tokens.admin });
+  assert.equal(log.status, 200);
+  assert.ok(log.body.data.length >= 1);
+  assert.equal(log.body.data[0].recipient, '962791234567');
+  assert.ok(log.body.pagination.total >= 1);
+  const logged = await api('GET', '/whatsapp/messages?provider=LOG&kind=ORDER_TRACKING', { token: tokens.admin });
+  assert.ok(logged.body.data.every((row) => row.channel === 'LOG' && row.kind === 'ORDER_TRACKING'));
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);

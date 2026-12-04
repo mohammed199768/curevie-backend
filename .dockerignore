@@ -16,6 +16,7 @@ nodemon.json
 *.log
 *.pdf
 backups/
+data/
 check_*.js
 collect_code.js
 req.js

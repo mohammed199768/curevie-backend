@@ -34,6 +34,8 @@ server.listen(PORT, async () => {
     await pool.query('SELECT 1');
     logger.info(`Server running on port ${PORT}`);
     alertStartup(PORT);
+    // Official WhatsApp details from the database, and the company number linked by QR (if any).
+    require('./utils/messaging').init().catch((err) => logger.warn('WHATSAPP_INIT_FAILED', { message: err.message }));
   } catch (err) {
     logger.error('PostgreSQL connection test failed on startup', { message: err.message });
     process.exit(1);
