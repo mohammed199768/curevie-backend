@@ -9,6 +9,7 @@ const { AppError } = require('../../middlewares/errorHandler');
 const sealed = require('../../utils/sealed-secret');
 const catalog = require('./catalog');
 const keyTests = require('./key-tests');
+const { logger } = require('../../utils/logger');
 const livekit = require('./livekit');
 
 const settingsRepo = new SettingsRepository(pool);
@@ -157,6 +158,10 @@ async function saveKey(provider, input, adminId) {
   const config = await getConfig();
   const credentials = credentialsFrom(provider, input);
   const result = await keyTests.testKey(provider, credentials, { voiceId: config.tts.voice_id });
+  // The detail is the provider's own text, already cut short and scrubbed of the key.
+  if (!result.ok || result.limited) {
+    logger.warn(`assistant key test ${provider}: ${result.ok ? 'accepted, limited key' : result.code} ${result.detail || ''}`.trim());
+  }
   if (!result.ok) {
     throw new AppError('The provider did not accept this key; nothing was saved', 400, 'KEY_TEST_FAILED', {
       reason: result.code,

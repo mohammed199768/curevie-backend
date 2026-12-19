@@ -95,6 +95,41 @@ test('ElevenLabs key test checks the speech models and reports the chosen voice'
   assert.deepEqual(unknownVoice.voice, { id: 'NoSuchVoice99', found: false });
 });
 
+test('ElevenLabs and OpenAI keys that only lack a read permission are accepted; wrong keys are still refused', async () => {
+  // ElevenLabs keys have separate permissions; a speech-only key cannot list models or read voices.
+  const noModelsRead = { detail: { status: 'missing_permissions', message: 'The API key you used is missing the permission models_read to execute this operation.' } };
+  const noVoicesRead = { detail: { code: 'insufficient_permissions', message: 'You do not have the required permissions for this action.' } };
+  const speechOnly = await testKey('ELEVENLABS', { secret: 'xi-key-5678' }, {
+    fetchImpl: fakeFetch([
+      ['https://api.elevenlabs.io/v1/models', json(401, noModelsRead)],
+      ['https://api.elevenlabs.io/v1/voices/', json(403, noVoicesRead)],
+    ]),
+    voiceId: 'VoiceLina123',
+  });
+  assert.equal(speechOnly.ok, true);
+  assert.equal(speechOnly.limited, true);
+  assert.deepEqual(speechOnly.models, {}, 'models stay unknown, so readiness does not call them unavailable');
+  assert.equal(speechOnly.voice, undefined, 'nothing is said about a voice the key cannot read');
+  assert.match(speechOnly.detail, /models_read/);
+
+  const wrong = await testKey('ELEVENLABS', { secret: 'xi-key-5678' }, {
+    fetchImpl: fakeFetch([['https://api.elevenlabs.io/v1/models', json(401, { detail: { type: 'authentication_error', code: 'invalid_api_key', message: 'Invalid API key' } })]]),
+  });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.code, 'INVALID_KEY');
+
+  const emptyList = await testKey('ELEVENLABS', { secret: 'xi-key-5678' }, {
+    fetchImpl: fakeFetch([['https://api.elevenlabs.io/v1/models', json(200, [])]]),
+  });
+  assert.equal(emptyList.ok, true, 'an empty list is not proof that our models are missing');
+
+  const restricted = await testKey('OPENAI', { secret: 'sk-openai-1' }, {
+    fetchImpl: fakeFetch([['https://api.openai.com', json(401, { error: { message: 'You have insufficient permissions for this operation. Missing scopes: api.model.read.' } })]]),
+  });
+  assert.equal(restricted.ok, true);
+  assert.equal(restricted.limited, true);
+});
+
 test('Anthropic key test goes through the SDK and marks models that do not exist', async () => {
   const fetchImpl = fakeFetch([
     ['https://api.anthropic.com/v1/models/claude-haiku-5-5', (href, headers) => (

@@ -12,6 +12,8 @@
  * Every test resolves to { ok, code?, detail?, models, voice? } and never throws for a provider answer.
  * code: INVALID_KEY (refused), UNREACHABLE (network or timeout), PROVIDER_ERROR (any other answer),
  *       MODEL_MISSING (the key works but none of our models for this provider exist).
+ * limited: true when the key is real but lacks the read permission our check uses (ElevenLabs "Models: read",
+ *       OpenAI api.model.read): it is accepted and its models stay unknown.
  * Secrets never appear in what is returned or logged: provider text is cut short and scrubbed.
  */
 const Anthropic = require('@anthropic-ai/sdk');
@@ -55,6 +57,22 @@ function classify(res, secrets, { refused = [401, 403] } = {}) {
   return fail('PROVIDER_ERROR', `HTTP ${res.status} ${scrub(errorText(res.body), secrets)}`.trim());
 }
 
+/**
+ * A real key that only lacks a read permission on the endpoint we use to check it (ElevenLabs keys have separate
+ * "Models: read" / "Voices: read" switches; OpenAI restricted keys have scopes such as api.model.read). The key is
+ * genuine, so it is accepted; the model list stays unknown instead of failing the save.
+ */
+const PERMISSION_TEXT = /missing_permissions|insufficient_permissions|missing the permission|missing scopes|insufficient permissions/i;
+
+function lacksReadPermission(res) {
+  if (![401, 403].includes(res.status) || !res.body) return false;
+  const e = res.body.detail || res.body.error || res.body;
+  const text = typeof e === 'string' ? e : [e.status, e.code, e.type, e.message].filter(Boolean).join(' ');
+  return PERMISSION_TEXT.test(text);
+}
+
+const limited = (res, secrets) => ({ ok: true, models: {}, limited: true, detail: scrub(errorText(res.body), secrets) });
+
 function finish(models) {
   const ids = Object.keys(models);
   if (ids.length && ids.every((id) => models[id] === false)) {
@@ -74,15 +92,25 @@ async function testSoniox({ secret }, { fetchImpl }) {
 async function testElevenLabs({ secret }, { fetchImpl, voiceId }) {
   const headers = { 'xi-api-key': secret };
   const res = await call(fetchImpl, 'https://api.elevenlabs.io/v1/models', { headers });
-  if (res.status !== 200) return classify(res, [secret]);
-  const available = new Set((Array.isArray(res.body) ? res.body : []).map((m) => m.model_id));
-  const result = finish(Object.fromEntries(modelsToCheck('ELEVENLABS').map((id) => [id, available.has(id)])));
-  if (voiceId) {
+  let result;
+  if (res.status === 200) {
+    const list = Array.isArray(res.body) ? res.body : (res.body?.models || []);
+    const available = new Set(list.map((m) => m.model_id));
+    // An empty list says nothing about our models (unknown, not missing).
+    result = available.size
+      ? finish(Object.fromEntries(modelsToCheck('ELEVENLABS').map((id) => [id, available.has(id)])))
+      : { ok: true, models: {} };
+  } else if (lacksReadPermission(res)) {
+    result = limited(res, [secret]);
+  } else {
+    return classify(res, [secret]);
+  }
+  if (voiceId && result.ok) {
     const voice = await call(fetchImpl, `https://api.elevenlabs.io/v1/voices/${encodeURIComponent(voiceId)}`, { headers });
-    // A voice that cannot be read is reported, not a failed key: the admin can pick another voice.
-    result.voice = voice.status === 200
-      ? { id: voiceId, found: true, name: scrub(voice.body?.name, [secret]).slice(0, 60) }
-      : { id: voiceId, found: false };
+    // A voice that cannot be read is reported, not a failed key: the admin can pick another voice. A key without
+    // "Voices: read" cannot tell, so nothing is said about the voice.
+    if (voice.status === 200) result.voice = { id: voiceId, found: true, name: scrub(voice.body?.name, [secret]).slice(0, 60) };
+    else if (!lacksReadPermission(voice)) result.voice = { id: voiceId, found: false };
   }
   return result;
 }
@@ -126,6 +154,7 @@ async function testOpenAI({ secret }, { fetchImpl }) {
     });
     if (res.status === 200) models[id] = true;
     else if (res.status === 404) models[id] = false;
+    else if (lacksReadPermission(res)) return limited(res, [secret]);
     else return classify(res, [secret]);
   }
   return finish(models);
