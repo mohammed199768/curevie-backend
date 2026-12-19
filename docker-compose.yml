@@ -96,8 +96,9 @@ services:
       context: ./voice-worker
     container_name: curevie_voice_worker
     restart: unless-stopped
-    # One warm process plus one process per call (each loads the voice-activity model; the turn model is shared).
-    mem_limit: 2g
+    # Idle about 1.4 GB (one warm process plus the shared turn-detection model); each call adds a process of a few
+    # hundred MB. 4 GB leaves room for the default of 3 calls at once.
+    mem_limit: 4g
     env_file:
       - path: ./.env.livekit
         required: false
