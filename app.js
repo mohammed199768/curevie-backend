@@ -74,6 +74,8 @@ app.use('/api/v1/earnings', require('./modules/earnings/earnings.routes'));
 app.use('/api/v1/settings', require('./modules/settings/settings.routes'));
 app.use('/api/v1/verification', require('./modules/verification/verification.routes'));
 app.use('/api/v1/whatsapp', require('./modules/whatsapp/whatsapp.routes'));
+// Visitor and voice-worker routes first: the admin router below requires an admin for everything after it.
+app.use('/api/v1/assistant', require('./modules/assistant/voice.routes'));
 app.use('/api/v1/assistant', require('./modules/assistant/assistant.routes'));
 app.use('/api/v1/analytics', require('./modules/analytics/analytics.routes'));
 app.use('/api/v1/contact', require('./modules/contact/contact.routes'));

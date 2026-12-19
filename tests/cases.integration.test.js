@@ -1763,6 +1763,153 @@ test('admin voice assistant page: sealed keys tested before saving, readiness gu
   }
 });
 
+test('voice engine: consented session, one worker claim, tools build a real order, yes check, usage and end', { skip }, async () => {
+  const crypto = require('node:crypto');
+  const keyTests = require('../modules/assistant/key-tests');
+  const realTest = keyTests.testKey;
+  keyTests.testKey = async () => ({ ok: true, models: {} });
+  const saved = { ...process.env };
+  process.env.LIVEKIT_API_KEY = 'APIvoicetest';
+  process.env.LIVEKIT_API_SECRET = 'voice-test-secret-0123456789abcdef0123';
+  process.env.ASSISTANT_WORKER_TOKEN = 'worker-token-0123456789abcdef0123456789';
+  const origin = { Origin: 'http://localhost:3002' };
+  const worker = (path, body) => api('POST', `/assistant/worker/sessions${path}`, {
+    body: body || {}, headers: { Authorization: `Bearer ${process.env.ASSISTANT_WORKER_TOKEN}` },
+  });
+  try {
+    // Self-hosted LiveKit: no LiveKit key is needed in the admin. The keys the session uses are tested and saved.
+    for (const provider of ['ANTHROPIC', 'OPENAI', 'SONIOX', 'ELEVENLABS']) {
+      const res = await api('PUT', `/assistant/admin/keys/${provider}`, { token: tokens.admin, body: { api_token: `${provider}-voice-0001` } });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+    }
+    const admin = (await api('GET', '/assistant/admin', { token: tokens.admin })).body.data;
+    assert.equal(admin.livekit_self_hosted, true);
+    const config = { ...admin.config, enabled: true, tts: { ...admin.config.tts, voice_id: 'VoiceLina12345', voice_name: 'Lina' } };
+    const on = await api('PUT', '/assistant/admin/config', { token: tokens.admin, body: config });
+    assert.equal(on.status, 200, JSON.stringify(on.body));
+    assert.equal(on.body.data.readiness.ready, true, JSON.stringify(on.body.data.readiness));
+
+    const status = await api('GET', '/assistant/status');
+    assert.equal(status.status, 200);
+    assert.equal(status.body.data.available, true);
+
+    // A session needs the consent tap and our own site.
+    assert.equal((await api('POST', '/assistant/sessions', { body: { page: '/ar' }, headers: origin })).status, 400);
+    assert.equal((await api('POST', '/assistant/sessions', { body: { consent: true }, headers: { Origin: 'https://evil.example' } })).status, 403);
+    const started = await api('POST', '/assistant/sessions', { body: { consent: true, page: '/ar/services', language: 'ar' }, headers: origin });
+    assert.equal(started.status, 201, JSON.stringify(started.body));
+    const ticket = started.body.data;
+    assert.equal(ticket.url, 'wss://api.curevie.net');
+    const claims = JSON.parse(Buffer.from(ticket.token.split('.')[1], 'base64url').toString());
+    assert.equal(claims.iss, 'APIvoicetest');
+    assert.equal(claims.video.room, `cv-${ticket.session_id}`);
+    assert.deepEqual(claims.video.canPublishSources, ['microphone']);
+    assert.equal(claims.roomConfig.agents[0].agentName, 'curevie-voice');
+    assert.equal(JSON.parse(claims.roomConfig.agents[0].metadata).session_id, ticket.session_id);
+    assert.ok(claims.exp - claims.nbf <= 600);
+    const id = ticket.session_id;
+    const stored = (await pool.query('SELECT patient_id, consent_at, room, status FROM assistant_sessions WHERE id = $1', [id])).rows[0];
+    assert.equal(stored.patient_id, null);
+    assert.ok(stored.consent_at);
+    assert.equal(stored.status, 'ACTIVE');
+
+    // Only the worker, with its token, and only after its one claim.
+    assert.equal((await api('POST', `/assistant/worker/sessions/${id}/claim`, { body: {} })).status, 401);
+    assert.equal((await api('POST', `/assistant/worker/sessions/${id}/claim`, { body: {}, headers: { Authorization: 'Bearer wrong-token-wrong-token-wrong-token-00' } })).status, 401);
+    assert.equal((await worker(`/${id}/tools/get_order`, { args: {} })).status, 409, 'no tools before the claim');
+    const claim = await worker(`/${id}/claim`);
+    assert.equal(claim.status, 200, JSON.stringify(claim.body));
+    const brain = claim.body.data;
+    const { sha256, ...body } = brain;
+    assert.equal(crypto.createHash('sha256').update(JSON.stringify(body)).digest('hex'), sha256);
+    assert.equal(brain.session_id, id);
+    assert.equal(brain.tts.voice_id, 'VoiceLina12345');
+    assert.ok(brain.keys.ELEVENLABS && brain.keys.ANTHROPIC, 'the keys the session needs');
+    assert.ok(!brain.keys.LIVEKIT);
+    assert.match(brain.prompt, /send_order/);
+    assert.equal((await worker(`/${id}/claim`)).status, 409, 'claimed once');
+
+    // Building the order by voice.
+    const tool = async (name, args = {}) => {
+      const res = await worker(`/${id}/tools/${name}`, { args });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+      return res.body.data;
+    };
+    const rulesNow = await tool('get_booking_rules');
+    assert.equal(rulesNow.ok, true);
+    const found = await tool('search_services', { query: 'CBC' });
+    assert.equal(found.ok, true, JSON.stringify(found));
+    const cbc = found.data.results.find((r) => r.name === 'CBC');
+    assert.ok(cbc && /^S\d+$/.test(cbc.ref), JSON.stringify(found.data));
+    assert.ok(cbc.price.spoken, 'prices come with spoken words');
+    const area = await tool('find_area', { query: 'Abdoun' });
+    assert.equal(area.ok, true, JSON.stringify(area));
+    const early = await tool('order_summary');
+    assert.equal(early.ok, false);
+    assert.equal(early.status, 'INCOMPLETE');
+    const updated = await tool('update_order', {
+      add_items: [cbc.ref], area_ref: area.data.areas[0].ref, address: 'Abdoun, Street 5, building 12',
+      name: 'Voice Guest', phone: '+962791234567',
+    });
+    assert.equal(updated.ok, true, JSON.stringify(updated));
+    assert.deepEqual(updated.data.order.missing, []);
+    assert.equal(updated.data.order.phone.local, '0791234567');
+    assert.equal((await tool('update_order', { phone: '0612345678' })).ok, false, 'a landline is refused');
+    const summary = await tool('order_summary');
+    assert.equal(summary.ok, true, JSON.stringify(summary));
+    assert.match(summary.data.summary_id, /^[0-9a-f]{12}$/);
+    assert.equal(summary.data.total.amount, 7.5);
+
+    // Nothing is sent without a clear yes to the current summary.
+    const no = await tool('send_order', { summary_id: summary.data.summary_id, summary_heard: true, yes_text: 'لا استنى' });
+    assert.equal(no.ok, false);
+    assert.equal(no.status, 'CONFIRMATION_UNCLEAR');
+    const mixed = await tool('send_order', { summary_id: summary.data.summary_id, summary_heard: true, yes_text: 'آه بس بدي أغير العنوان' });
+    assert.equal(mixed.status, 'CONFIRMATION_UNCLEAR');
+    const stale = await tool('send_order', { summary_id: 'abcdefabcdef', summary_heard: true, yes_text: 'آه ابعته' });
+    assert.equal(stale.status, 'SUMMARY_OUTDATED');
+    const casesBefore = (await pool.query('SELECT COUNT(*)::int AS n FROM cases')).rows[0].n;
+    const sent = await tool('send_order', { summary_id: summary.data.summary_id, summary_heard: true, yes_text: 'آه ابعته', yes_confidence: 0.93 });
+    assert.equal(sent.ok, true, JSON.stringify(sent));
+    assert.match(sent.page.track_url, /\/ar\/track\//);
+    assert.ok(sent.data.reference_spoken);
+    assert.equal((await pool.query('SELECT COUNT(*)::int AS n FROM cases')).rows[0].n, casesBefore + 1);
+    const again = await tool('send_order', { summary_id: summary.data.summary_id, summary_heard: true, yes_text: 'آه' });
+    assert.equal(again.status, 'ALREADY_SENT');
+    const caseRow = (await pool.query('SELECT s.case_id, r.guest_name FROM assistant_sessions s JOIN cases r ON r.id = s.case_id WHERE s.id = $1', [id])).rows[0];
+    assert.equal(caseRow.guest_name, 'Voice Guest');
+
+    // Usage is priced on the server, then the call ends with its transcript.
+    const usage = await worker(`/${id}/usage`, { items: [
+      { provider: 'ANTHROPIC', kind: 'LLM', model: 'claude-haiku-5-5', quantity: 4000, unit: 'INPUT_TOKENS' },
+      { provider: 'ELEVENLABS', kind: 'TTS', model: 'eleven_v4_turbo', quantity: 300, unit: 'CHARACTERS' },
+    ] });
+    assert.equal(usage.status, 200, JSON.stringify(usage.body));
+    assert.equal(usage.body.data.stop, false);
+    assert.ok(usage.body.data.recorded_usd > 0);
+    const end = await worker(`/${id}/end`, { reason: 'ORDER_SENT', transcript: [
+      { role: 'assistant', text: 'أهلين', at: '2026-12-19T10:00:00Z' }, { role: 'user', text: 'بدي تحليل دم', at: '2026-12-19T10:00:05Z' },
+    ] });
+    assert.equal(end.status, 200, JSON.stringify(end.body));
+    const ended = (await pool.query('SELECT status, end_reason, transcript, draft FROM assistant_sessions WHERE id = $1', [id])).rows[0];
+    assert.equal(ended.status, 'ENDED');
+    assert.equal(ended.end_reason, 'ORDER_SENT');
+    assert.equal(ended.transcript.length, 2);
+    assert.ok(!('phone_token' in ended.draft) && !('id_document_token' in ended.draft));
+    assert.equal((await worker(`/${id}/tools/get_order`, { args: {} })).status, 409, 'no tools after the end');
+
+    // A signed-in patient's session belongs to the account.
+    const mine = await api('POST', '/assistant/sessions', { token: tokens.patient, body: { consent: true }, headers: origin });
+    assert.equal(mine.status, 201, JSON.stringify(mine.body));
+    assert.equal((await pool.query('SELECT patient_id FROM assistant_sessions WHERE id = $1', [mine.body.data.session_id])).rows[0].patient_id, ids.patient);
+  } finally {
+    keyTests.testKey = realTest;
+    for (const name of ['LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET', 'ASSISTANT_WORKER_TOKEN']) {
+      if (saved[name] === undefined) delete process.env[name]; else process.env[name] = saved[name];
+    }
+  }
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);

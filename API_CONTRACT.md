@@ -528,6 +528,36 @@ only `hint` (last 4 characters). Key fields are named `api_token` so the request
   cost_usd, patient_id, patient_name, case_id, case_reference }`. Rows are written by the voice engine (phase 1c).
 - Audit: `ASSISTANT_CONFIG_UPDATED`, `ASSISTANT_KEY_SAVED`, `ASSISTANT_KEY_TESTED`, `ASSISTANT_KEY_REMOVED` (never a key).
 
+## 6f. Voice assistant calls (2026-12-19, R-013 phase 1c)
+
+Audio runs on the self-hosted LiveKit (`wss://api.curevie.net`, see architecture/backend.md §16-17). Under `/api/v1/assistant`.
+
+- `GET /assistant/status` (public) -> `{ data: { available, max_minutes } }`. `available` = switched on, every needed key
+  tested OK, budget left, and LiveKit configured on the server. The patient site shows its voice button only then.
+- `POST /assistant/sessions` (guest or patient token; guest rate limit; browsers from our own origins only, else 403
+  `CORS_BLOCKED`) body `{ consent: true, page?, language?: ar|en }` -> 201 `{ data: { session_id, url, token, max_minutes } }`.
+  `token` is a LiveKit join ticket for room `cv-<session_id>` (microphone only, valid 5 min; a session nobody joins is closed after 2 min) that also dispatches the
+  agent `curevie-voice`. A signed-in patient's session (and order) belongs to the account.
+  Errors: 400 without `consent: true`; 503 `ASSISTANT_UNAVAILABLE` (off, not ready, or the daily/monthly cap reached);
+  503 `ASSISTANT_BUSY` (concurrent calls cap); 429 `TOO_MANY_SESSIONS` (calls per device per hour).
+- **Worker routes** `POST /assistant/worker/sessions/:id/...`: only for the voice worker inside Docker, with
+  `Authorization: Bearer <ASSISTANT_WORKER_TOKEN>` (at least 32 characters; otherwise 401 `NO_TOKEN`). nginx answers 404 to
+  them from outside.
+  - `/claim` -> `{ data: Brain }` once per session (then 409 `SESSION_NOT_CLAIMABLE`). `Brain = { version, session_id,
+    language, greeting, prompt, stt, llm, tts, limits: { max_seconds }, texts, emergency_words, keys, sha256 }`;
+    `sha256` is over `JSON.stringify` of the rest. `keys` holds only the provider keys this session uses.
+  - `/tools/:name` body `{ args }` -> `{ data: { ok: true, data } | { ok: false, status, guidance, data? } }`, plus `page`
+    for the screen only (`send_order`: `{ reference, track_url }`). Tools: `get_booking_rules`, `search_services`,
+    `find_area`, `update_order`, `get_order`, `request_phone_code`, `check_phone_code`, `set_id_document`,
+    `order_summary`, `send_order`. 409 `SESSION_NOT_ACTIVE` before the claim or after the end.
+    `send_order` args `{ summary_id, summary_heard: true, yes_text, yes_confidence? }`: refused unless the draft still
+    matches the summary (`SUMMARY_OUTDATED`) and `yes_text` is a clear yes (`CONFIRMATION_UNCLEAR`); one order per call
+    (`ALREADY_SENT`). The order goes through the normal `createCase` with all its checks.
+  - `/usage` body `{ items: [{ provider, kind: STT|LLM|TTS|ROOM, model?, quantity, unit }] }` (max 200) ->
+    `{ data: { recorded_usd, stop, reason: BUDGET|SWITCHED_OFF|null } }`. Priced on the server from its catalog.
+  - `/end` body `{ reason, failed?, transcript?: [{ role: user|assistant, text, at? }] }` -> `{ data: { ended } }`.
+    Transcripts are cleared after 30 days; the phone and ID tokens are removed from the draft at the end.
+
 ## 7. Real-time (socket.io)
 
 Connect to the API origin (`https://api.curevie.net`, path `/socket.io`) with `auth: { token: <access token> }`.

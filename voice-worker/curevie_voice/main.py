@@ -1,0 +1,183 @@
+"""Curevie voice worker: joins a visitor's LiveKit room when the backend's token dispatches agent "curevie-voice".
+
+Per session: claim it from the backend (once) → served brain → speech-to-text, model and voice → greet → talk →
+report usage every 15 s (stop when the backend says the budget is reached) → end at the minute limit or when the
+visitor leaves → send the transcript. Run: ``python -m curevie_voice.main start`` (env: LIVEKIT_URL,
+LIVEKIT_API_KEY, LIVEKIT_API_SECRET, ASSISTANT_WORKER_TOKEN, CUREVIE_BACKEND_URL).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from typing import Any
+
+from livekit import rtc
+from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli
+from livekit.plugins import silero
+from livekit.plugins.turn_detector.multilingual import MultilingualModel
+
+from .agent import CurevieAgent, DialogueState, PageBridge
+from .backend import Backend, BackendError, BrainError
+from .providers import build_llm, build_stt, build_tts
+from .speech import speak_phones
+from .usage import UsageMeter
+
+AGENT_NAME = "curevie-voice"
+USAGE_EVERY_SECONDS = 15
+log = logging.getLogger("curevie.voice")
+
+
+def prewarm(proc: JobProcess) -> None:
+    proc.userdata["vad"] = silero.VAD.load()
+
+
+# One warm process (the default is one per CPU core, each holding the models); calls are capped by the backend.
+server = AgentServer(setup_fnc=prewarm, num_idle_processes=1)
+
+
+@server.rtc_session(agent_name=AGENT_NAME)
+async def entrypoint(ctx: JobContext) -> None:
+    try:
+        session_id = json.loads(ctx.job.metadata or "{}")["session_id"]
+    except (ValueError, KeyError, TypeError):
+        log.warning("job without a session id: ignored")
+        return
+    backend = Backend(session_id)
+    try:
+        brain = await backend.claim()
+    except (BackendError, BrainError) as err:
+        # Already claimed by another worker, ended, or the brain failed its check: say nothing, join nothing.
+        log.warning("session %s not claimed: %s", session_id[:8], err)
+        await backend.aclose()
+        return
+
+    state = DialogueState()
+    transcript: list[dict[str, str]] = []
+    meter = UsageMeter(brain)
+    end = {"reason": "VISITOR_LEFT", "failed": False}
+    lang = brain.get("language", "ar")
+
+    def text(key: str) -> str:
+        return brain["texts"].get(f"{key}_{lang}") or brain["texts"].get(f"{key}_ar", "")
+
+    vad = ctx.proc.userdata["vad"]
+    try:
+        session: AgentSession = AgentSession(
+            stt=build_stt(brain, vad),
+            llm=build_llm(brain),
+            tts=build_tts(brain),
+            vad=vad,
+            turn_handling={
+                "turn_detection": MultilingualModel(),
+                # Older callers: a longer wait before the turn ends (Sara starts at 0.30–1.60 s).
+                "endpointing": {"min_delay": 0.5, "max_delay": 3.0},
+            },
+            tts_text_transforms=["filter_markdown", "filter_emoji", speak_phones],
+            max_tool_steps=4,
+            user_away_timeout=30.0,
+        )
+    except Exception as err:
+        log.error("session %s: providers could not start: %s", session_id[:8], err)
+        await backend.end("PROVIDERS_FAILED", [], failed=True)
+        await backend.aclose()
+        return
+
+    @session.on("metrics_collected")
+    def _metrics(ev: Any) -> None:
+        meter.add(ev.metrics)
+
+    @session.on("conversation_item_added")
+    def _item(ev: Any) -> None:
+        item = ev.item
+        role = getattr(item, "role", None)
+        if role in ("user", "assistant") and getattr(item, "text_content", None):
+            transcript.append({"role": role, "text": item.text_content[:4000],
+                               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+    page = PageBridge(ctx.room, state)
+    agent = CurevieAgent(brain=brain, backend=backend, state=state, page=page)
+
+    async def id_photo_done(data: rtc.RpcInvocationData) -> str:
+        if data.caller_identity != state.visitor_identity:
+            return json.dumps({"ok": False})
+        try:
+            token = json.loads(data.payload or "{}").get("token", "")
+        except ValueError:
+            token = ""
+        result = await agent._tool("set_id_document", {"token": token})
+        agent.state.forget_summary()
+        if result.get("ok"):
+            session.generate_reply(instructions="The ID photo has arrived for this order. Tell them briefly, thank "
+                                                "them, and continue with the next booking step.")
+        else:
+            session.generate_reply(instructions=f"The ID photo step did not work: {result.get('guidance', '')} "
+                                                "Explain simply.")
+        return json.dumps({"ok": bool(result.get("ok"))})
+
+    async def finish() -> None:
+        items = meter.take()
+        try:
+            if items:
+                await backend.usage(items)
+            await backend.end(end["reason"], transcript, failed=end["failed"])
+        except BackendError as err:
+            log.warning("session %s: could not report the end: %s", session_id[:8], err)
+        await backend.aclose()
+
+    ctx.add_shutdown_callback(finish)
+
+    await ctx.connect()
+    ctx.room.local_participant.register_rpc_method("curevie.id_photo_done", id_photo_done)
+    visitor = await ctx.wait_for_participant()
+    if not visitor.identity.startswith("visitor-"):
+        end.update(reason="WRONG_PARTICIPANT", failed=True)
+        ctx.shutdown("wrong participant")
+        return
+    state.visitor_identity = visitor.identity
+
+    await session.start(agent, room=ctx.room)
+    session.say(brain.get("greeting") or "", allow_interruptions=True)
+
+    async def stop_with(line: str, reason: str) -> None:
+        end["reason"] = reason
+        try:
+            handle = session.say(line, allow_interruptions=False)
+            await handle.wait_for_playout()
+        finally:
+            ctx.shutdown(reason)
+
+    async def time_limit() -> None:
+        await asyncio.sleep(max(int(brain["limits"]["max_seconds"]), 60))
+        await stop_with(text("time_up"), "TIME_LIMIT")
+
+    async def usage_loop() -> None:
+        while True:
+            await asyncio.sleep(USAGE_EVERY_SECONDS)
+            items = meter.take()
+            if not items:
+                continue
+            try:
+                answer = await backend.usage(items)
+            except BackendError as err:
+                log.warning("usage not recorded: %s", err)
+                continue
+            if answer.get("stop"):
+                await stop_with(text("budget"), answer.get("reason") or "BUDGET")
+                return
+
+    tasks = [asyncio.create_task(time_limit()), asyncio.create_task(usage_loop())]
+
+    @session.on("close")
+    def _closed(ev: Any) -> None:
+        for task in tasks:
+            task.cancel()
+        if state.order_sent and end["reason"] == "VISITOR_LEFT":
+            end["reason"] = "ORDER_SENT"
+        ctx.shutdown("session closed")
+
+
+if __name__ == "__main__":
+    cli.run_app(server)

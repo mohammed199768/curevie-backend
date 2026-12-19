@@ -42,7 +42,11 @@ services:
       dockerfile: Dockerfile
     container_name: curevie_backend
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - .env
+      # LiveKit keys and the voice worker token (R-013), server only.
+      - path: ./.env.livekit
+        required: false
     environment:
       NODE_ENV: production
       # Inside compose the database is the "postgres" service; an empty DATABASE_URL makes
@@ -84,6 +88,26 @@ services:
     mem_limit: 1g
     cpus: 2
     networks: [curevie_net]
+
+  # The voice assistant's agent (R-013 phase 1c): joins visitors' LiveKit rooms, gets its brain and tools from the
+  # backend over this network. Outbound internet only (speech and model providers); no published port.
+  voice-worker:
+    build:
+      context: ./voice-worker
+    container_name: curevie_voice_worker
+    restart: unless-stopped
+    # One warm process plus one process per call (each loads the voice-activity model; the turn model is shared).
+    mem_limit: 2g
+    env_file:
+      - path: ./.env.livekit
+        required: false
+    environment:
+      LIVEKIT_URL: ws://livekit:7880
+      CUREVIE_BACKEND_URL: http://backend:5000
+    networks: [curevie_net]
+    depends_on:
+      - livekit
+      - backend
 
   livekit:
     # Voice assistant audio (R-013). Config: livekit/livekit.yaml; keys: .env.livekit (server only).

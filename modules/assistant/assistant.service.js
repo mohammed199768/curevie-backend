@@ -9,6 +9,7 @@ const { AppError } = require('../../middlewares/errorHandler');
 const sealed = require('../../utils/sealed-secret');
 const catalog = require('./catalog');
 const keyTests = require('./key-tests');
+const livekit = require('./livekit');
 
 const settingsRepo = new SettingsRepository(pool);
 const CONFIG_KEY = 'assistant.config';
@@ -58,9 +59,10 @@ async function listKeys() {
   return catalog.PROVIDERS.map((provider) => byProvider.get(provider) || { provider, configured: false });
 }
 
-/** Which providers the current choices need. */
+/** Which providers the current choices need. LiveKit needs no key here when this server runs it (.env.livekit). */
 function neededProviders(config) {
-  const needed = new Set(['LIVEKIT', 'ELEVENLABS', config.llm.primary.provider]);
+  const needed = new Set(['ELEVENLABS', config.llm.primary.provider]);
+  if (!livekit.settings().configured) needed.add('LIVEKIT');
   if (config.stt.mode.includes('soniox')) needed.add('SONIOX');
   if (config.llm.fallback) needed.add(config.llm.fallback.provider);
   return [...needed];
@@ -120,6 +122,8 @@ async function overview() {
     readiness: readiness(config, keys),
     spend: { ...money, daily_cap_usd: config.limits.daily_usd, monthly_cap_usd: config.limits.monthly_usd },
     catalog: catalog.publicCatalog(),
+    // The audio server runs on this VPS: the admin's LiveKit key card is not needed.
+    livekit_self_hosted: livekit.settings().configured,
   };
 }
 

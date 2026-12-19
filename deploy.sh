@@ -16,7 +16,7 @@ if [ -d .git ]; then
 fi
 
 echo "==> Building Docker images..."
-docker compose build backend idcheck
+docker compose build backend idcheck voice-worker
 
 echo "==> Starting the database and Redis..."
 docker compose up -d --wait postgres redis
