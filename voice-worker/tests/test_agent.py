@@ -80,6 +80,27 @@ def test_tools_have_schemas():
         assert "Args:" not in schema["description"], "argument docs go to the parameters"
 
 
+def test_claude_accepts_the_tool_schemas():
+    """Claude's strict tools refuse an enum on a field that may be null (19/12: every reply failed with
+    'Enum value MALE does not match declared type'). These are the exact schemas the Claude plugin sends."""
+    from livekit.agents.llm._provider_format.anthropic import to_fnc_ctx
+
+    agent, *_ = make()
+    for tool in to_fnc_ctx(llm.ToolContext(agent.tools)):
+        for name, prop in tool["input_schema"].get("properties", {}).items():
+            kinds = prop.get("type")
+            nullable = kinds == "null" or (isinstance(kinds, list) and "null" in kinds)
+            assert not ("enum" in prop and nullable), f"{tool['name']}.{name}: enum on a nullable field"
+
+
+def test_gender_and_age_take_only_known_words():
+    agent, backend, *_ = make()
+    call(agent.update_order, recipient_gender="female", recipient_age_group="Child")
+    call(agent.update_order, recipient_gender="unknown", recipient_age_group="ADULT", notes="for my mother")
+    assert backend.calls[0] == ("update_order", {"recipient_gender": "FEMALE", "recipient_age_group": "CHILD"})
+    assert backend.calls[1] == ("update_order", {"recipient_age_group": "ADULT", "notes": "for my mother"})
+
+
 def test_send_needs_a_heard_summary_and_a_later_clear_yes():
     agent, backend, page, state = make()
     # No summary yet.

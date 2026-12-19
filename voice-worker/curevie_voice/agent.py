@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any
 
 from livekit.agents import Agent, RunContext, StopResponse, function_tool, llm
 
@@ -46,6 +46,12 @@ class DialogueState:
 def _for_model(result: dict[str, Any]) -> str:
     """The tool result the model sees: never the page-only part."""
     return json.dumps({k: v for k, v in result.items() if k != "page"}, ensure_ascii=False)
+
+
+def _one_of(value: str | None, allowed: tuple[str, ...]) -> str | None:
+    """The value in upper case when it is one of the allowed words, else None (the field is left out)."""
+    word = (value or "").strip().upper()
+    return word if word in allowed else None
 
 
 class CurevieAgent(Agent):
@@ -118,8 +124,10 @@ class CurevieAgent(Agent):
         phone: str | None = None,
         scheduled_for: str | None = None,
         notes: str | None = None,
-        recipient_gender: Literal["MALE", "FEMALE"] | None = None,
-        recipient_age_group: Literal["CHILD", "ADULT"] | None = None,
+        # Plain strings, checked below: Claude refuses a tool whose optional field is an enum that allows null
+        # (strict schema {"type": ["string", "null"], "enum": [..., null]}), and then the whole reply fails.
+        recipient_gender: str | None = None,
+        recipient_age_group: str | None = None,
     ) -> str:
         """Change the order being built. Send only what changed. Returns the whole order and what is still missing.
 
@@ -132,9 +140,11 @@ class CurevieAgent(Agent):
             phone: their Jordanian mobile as digits, e.g. 0791234567
             scheduled_for: the visit time as ISO 8601 with +03:00, only if they asked for a specific time
             notes: who the visit is for if not them, and anything the team should know
-            recipient_gender: the patient's gender, if known
+            recipient_gender: the patient's gender if known: MALE or FEMALE
             recipient_age_group: CHILD or ADULT, if known
         """
+        recipient_gender = _one_of(recipient_gender, ("MALE", "FEMALE"))
+        recipient_age_group = _one_of(recipient_age_group, ("CHILD", "ADULT"))
         args = {k: v for k, v in {
             "add_items": add_items, "remove_items": remove_items, "area_ref": area_ref, "address": address,
             "name": name, "phone": phone, "scheduled_for": scheduled_for, "notes": notes,
