@@ -1,0 +1,24 @@
+# Self-hosted LiveKit server for the voice assistant (R-013). No secrets here:
+# the API key and secret come from LIVEKIT_KEYS in /opt/curevie-backend/.env.livekit (server only, never committed).
+#
+# Signalling: browsers connect to wss://api.curevie.net/rtc (nginx -> livekit:7880 on the Docker network).
+# The backend and the voice worker talk to http://livekit:7880 directly; the server API is not published.
+# Media: straight to the VPS on UDP 7882 (all calls share this one port), TCP 7881 when UDP is blocked.
+port: 7880
+log_level: info
+
+rtc:
+  tcp_port: 7881
+  udp_port: 7882
+  # The public address announced to browsers (the container only sees its Docker address).
+  node_ip: 187.126.20.56
+  use_external_ip: false
+
+# One visitor + one agent per room. Rooms close a minute after they empty.
+room:
+  empty_timeout: 60
+  departure_timeout: 20
+  max_participants: 3
+
+turn:
+  enabled: false

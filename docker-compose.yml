@@ -85,6 +85,22 @@ services:
     cpus: 2
     networks: [curevie_net]
 
+  livekit:
+    # Voice assistant audio (R-013). Config: livekit/livekit.yaml; keys: .env.livekit (server only).
+    image: livekit/livekit-server:v1.14.1
+    container_name: curevie_livekit
+    restart: unless-stopped
+    command: --config /etc/livekit.yaml
+    env_file:
+      - path: ./.env.livekit
+        required: false
+    volumes:
+      - ./livekit/livekit.yaml:/etc/livekit.yaml:ro
+    ports:
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    networks: [curevie_net]
+
   nginx:
     image: nginx:1.26-alpine
     container_name: curevie_nginx
