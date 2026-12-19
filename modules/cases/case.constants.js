@@ -17,9 +17,16 @@ const ITEM_CATALOG = {
 };
 
 // SQL expression giving the clinical kind of a case_services row (needs the join s = services).
+// A package made only of lab tests is lab work ('LAB'): it goes to the lab partner, lab staff can take it
+// and upload its results, and the home-visit fee rules see it. Other packages stay 'PACKAGE'.
 const SERVICE_KIND_SQL = `CASE cs.item_type
   WHEN 'SERVICE' THEN COALESCE(s.service_kind, 'MEDICAL')
-  ELSE 'PACKAGE' END`;
+  ELSE COALESCE((
+    SELECT 'LAB' FROM package_services kind_ps
+    JOIN services kind_s ON kind_s.id = kind_ps.service_id
+    WHERE kind_ps.package_id = cs.package_id
+    HAVING COUNT(*) > 0 AND BOOL_AND(kind_s.service_kind = 'LAB')
+  ), 'PACKAGE') END`;
 
 // Provider types able to perform each kind (first = best match).
 // Nurses collect lab samples at home, so they come right after lab technicians.

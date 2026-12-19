@@ -17,7 +17,8 @@ const PACKAGE_JOINS = `
     SELECT
       json_agg(json_build_object(
         'id', s.id, 'name', s.name, 'name_ar', s.name_ar, 'name_en', s.name_en,
-        'price', s.price, 'service_kind', s.service_kind, 'is_active', s.is_active
+        'price', s.price, 'service_kind', s.service_kind, 'is_active', s.is_active,
+        'requires_fasting', s.requires_fasting
       ) ORDER BY ps.display_order, s.name) AS services,
       COUNT(*) AS services_count,
       SUM(s.price) AS items_total

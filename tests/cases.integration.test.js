@@ -623,6 +623,8 @@ test('public catalog counts match what a visitor can order', { skip }, async () 
   const byKind = Object.fromEntries(res.body.data.services.map((row) => [row.service_kind, row.count]));
   assert.deepEqual(byKind, { MEDICAL: 1, LAB: 1 }, 'inactive and VIP-only services are not counted');
   assert.equal(res.body.data.packages, 1);
+  assert.equal(res.body.data.package_categories.reduce((sum, row) => sum + row.count, 0), 1,
+    'the per-category split adds up to the total');
 });
 
 test('catalog images are stored on disk and served publicly', { skip }, async () => {
@@ -931,6 +933,50 @@ test('lab orders go straight to the partner lab with one home-visit fee', { skip
   } finally {
     await setting('routing.partners', { lab_provider_id: null, radiology_provider_id: null });
     await setting('lab.home_visit_fee', { amount: 0 });
+  }
+});
+
+test('a lab-only package is lab work and its price already holds the home-visit fee', { skip }, async () => {
+  const setting = (key, body) => api('PUT', `/settings/${key}`, { token: tokens.admin, body });
+  const created = await api('POST', '/packages', {
+    token: tokens.admin,
+    body: { name: 'Lab panel', total_cost: 20, service_ids: [ids.labTest] },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const labPackageId = created.body.id || created.body.data?.id || created.body.package?.id;
+  assert.ok(labPackageId, JSON.stringify(created.body));
+  await setting('routing.partners', { lab_provider_id: ids['lab@test.io'], radiology_provider_id: null });
+  await setting('lab.home_visit_fee', { amount: 5 });
+  try {
+    const alone = await api('POST', '/cases', {
+      token: tokens.patient,
+      body: { area_id: ids.area, items: [{ type: 'PACKAGE', id: labPackageId }] },
+    });
+    assert.equal(alone.status, 201, JSON.stringify(alone.body));
+    const line = alone.body.data.services.find((s) => s.package_id === labPackageId);
+    assert.equal(line.service_kind, 'LAB', 'a package of lab tests only is lab work');
+    assert.deepEqual([line.status, line.provider_id], ['ASSIGNED', ids['lab@test.io']], 'it goes to the partner lab');
+    assert.equal(alone.body.data.services.some((s) => s.service_system_key === 'lab_home_visit'), false,
+      'no separate visit fee: the package price includes it');
+    assert.equal(Number(alone.body.data.invoice.final_amount), 20);
+
+    const withTest = await api('POST', '/cases', {
+      token: tokens.patient,
+      body: { area_id: ids.area, items: [{ type: 'PACKAGE', id: labPackageId }, { type: 'SERVICE', id: ids.labTest }] },
+    });
+    assert.equal(withTest.status, 201, JSON.stringify(withTest.body));
+    assert.equal(withTest.body.data.services.some((s) => s.service_system_key === 'lab_home_visit'), false,
+      'a lab test next to a lab package adds no second visit fee');
+
+    const mixed = (await api('GET', '/packages')).body.data.find((p) => p.id === ids.package);
+    assert.ok(mixed, 'the mixed package is still listed');
+    for (const view of [alone, withTest]) {
+      await api('POST', `/cases/${view.body.data.case.id}/cancel`, { token: tokens.admin, body: {} });
+    }
+  } finally {
+    await setting('routing.partners', { lab_provider_id: null, radiology_provider_id: null });
+    await setting('lab.home_visit_fee', { amount: 0 });
+    await api('PUT', `/packages/${labPackageId}`, { token: tokens.admin, body: { is_active: false } });
   }
 });
 

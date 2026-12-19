@@ -255,9 +255,20 @@ class ServiceRepository extends BaseRepository {
          GROUP BY service_kind, category_id`,
         [], db
       ),
-      this._query('SELECT COUNT(*)::int AS count FROM packages WHERE is_active = TRUE AND is_vip_exclusive = FALSE', [], db),
+      this._query(
+        `SELECT category_id, COUNT(*)::int AS count
+         FROM packages
+         WHERE is_active = TRUE AND is_vip_exclusive = FALSE
+         GROUP BY category_id`,
+        [], db
+      ),
     ]);
-    return { services: services.rows, packages: packages.rows[0].count };
+    // packages: the total (older clients); package_categories: the same split by category.
+    return {
+      services: services.rows,
+      packages: packages.rows.reduce((sum, row) => sum + row.count, 0),
+      package_categories: packages.rows,
+    };
   }
 
   async getMediaInfo(id, db = null) {

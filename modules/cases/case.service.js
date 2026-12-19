@@ -543,8 +543,8 @@ async function findSystemService(client, systemKey) {
 
 /**
  * Runs inside the transaction after lines are added to a case:
- *  - adds the lab home-visit fee once when the case has lab work and no active fee line;
- *  - cancels the fee when no lab work is left;
+ *  - adds the lab home-visit fee once when the case has lab work, no lab package and no active fee line;
+ *  - cancels the fee when no lab work is left, or a lab package (its price includes the visit) is in the case;
  *  - assigns waiting LAB / RADIOLOGY lines to the partner account of that kind, if one is set.
  * Returns the partner assignments made, for notifications after commit.
  * @param {{ id: string, patient_id: string|null }} caseRow
@@ -558,11 +558,13 @@ async function applyPartnerRules(client, caseRow) {
   let lines = await caseRepo.findServicesByCase(caseRow.id, client);
   const active = lines.filter((line) => line.status !== SERVICE_STATUS.CANCELLED);
   const feeLines = active.filter((line) => line.service_system_key === SYSTEM_SERVICES.LAB_HOME_VISIT);
-  const hasLabWork = active.some((line) => line.service_kind === 'LAB'
+  const labLines = active.filter((line) => line.service_kind === 'LAB'
     && line.service_system_key !== SYSTEM_SERVICES.LAB_HOME_VISIT);
+  // A lab package's price already includes the sample visit, so with one in the order no fee is added.
+  const needsFee = labLines.length > 0 && !labLines.some((line) => line.item_type === 'PACKAGE');
   const feeAmount = toMoney(feeSetting?.amount ?? 5);
 
-  if (hasLabWork && !feeLines.length && feeAmount > 0) {
+  if (needsFee && !feeLines.length && feeAmount > 0) {
     const feeService = await findSystemService(client, SYSTEM_SERVICES.LAB_HOME_VISIT);
     // The visit fee is charged in full: no VIP discount.
     await caseRepo.insertCaseService({
@@ -574,7 +576,7 @@ async function applyPartnerRules(client, caseRow) {
       bundle_price: feeAmount,
     }, client);
     lines = await caseRepo.findServicesByCase(caseRow.id, client);
-  } else if (!hasLabWork) {
+  } else if (!needsFee) {
     for (const fee of feeLines.filter((line) => [SERVICE_STATUS.PENDING, SERVICE_STATUS.ASSIGNED,
       SERVICE_STATUS.ACCEPTED].includes(line.status))) {
       await caseRepo.updateServiceStatus(fee.id, { status: SERVICE_STATUS.CANCELLED }, client);

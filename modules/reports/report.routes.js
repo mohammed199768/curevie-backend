@@ -117,13 +117,17 @@ router.get(
         ORDER BY total DESC
       `, params),
       pool.query(`
-        SELECT cs.item_name AS service_name, cs.item_type, ${SERVICE_KIND_SQL} AS service_kind,
-               COUNT(*)::int AS count, COALESCE(SUM(cs.bundle_price), 0) AS revenue
-        FROM case_services cs
-        JOIN cases c ON c.id = cs.case_id
-        LEFT JOIN services s ON s.id = cs.service_id
-        WHERE cs.status <> 'CANCELLED' AND ${IN_RANGE('c.created_at')}
-        GROUP BY cs.item_name, cs.item_type, service_kind
+        SELECT service_name, item_type, service_kind,
+               COUNT(*)::int AS count, COALESCE(SUM(bundle_price), 0) AS revenue
+        FROM (
+          -- The kind is worked out per line first: for packages it looks at the package's services.
+          SELECT cs.item_name AS service_name, cs.item_type, ${SERVICE_KIND_SQL} AS service_kind, cs.bundle_price
+          FROM case_services cs
+          JOIN cases c ON c.id = cs.case_id
+          LEFT JOIN services s ON s.id = cs.service_id
+          WHERE cs.status <> 'CANCELLED' AND ${IN_RANGE('c.created_at')}
+        ) lines
+        GROUP BY service_name, item_type, service_kind
         ORDER BY revenue DESC, count DESC
         LIMIT 10
       `, params),
