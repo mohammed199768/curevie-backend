@@ -1506,6 +1506,123 @@ test('admin WhatsApp page: status, primary channel, test message and message log
   assert.ok(logged.body.data.every((row) => row.channel === 'LOG' && row.kind === 'ORDER_TRACKING'));
 });
 
+test('account from an order: one tap makes a phone account, phone-code sign-in, existing accounts need a code', { skip }, async () => {
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const setRules = (value) => pool.query("UPDATE app_settings SET value = $1::jsonb WHERE key = 'verification'", [JSON.stringify(value)]);
+  const codeFor = async (phone) => {
+    const res = await api('POST', '/verification/phone/request', { body: { phone } });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    return res.body.data.dev_code;
+  };
+  const guestOrder = async (extra) => {
+    const res = await api('POST', '/cases/public', {
+      body: {
+        guest_name: 'Om Khaled', address: 'Abdoun, building 9', area_id: ids.area,
+        items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }], recipient_gender: 'FEMALE', recipient_age_group: 'ADULT',
+        ...extra,
+      },
+    });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    return res.body.data.tracking_token;
+  };
+
+  await setRules({ require_id: true, require_phone: false });
+  try {
+    // A guest who verified the phone and sent an accepted ID while ordering.
+    const idUpload = await api('POST', '/verification/id-document', { form: fileForm(png, 'id.png', 'image/png') });
+    assert.equal(idUpload.status, 201, JSON.stringify(idUpload.body));
+    const confirmed = await api('POST', '/verification/phone/confirm', {
+      body: { phone: '0771234500', code: await codeFor('0771234500') },
+    });
+    const token = await guestOrder({
+      guest_phone: '0771234500', id_document_token: idUpload.body.data.id_document_token,
+      phone_verification_token: confirmed.body.data.verification_token,
+    });
+
+    const made = await api('POST', '/auth/order-account', { body: { tracking_token: token } });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    assert.equal(made.body.existing_account, false);
+    assert.equal(made.body.user.email, null, 'no email is asked for');
+    assert.equal(made.body.user.full_name, 'Om Khaled');
+    assert.equal(made.body.user.phone, '0771234500');
+    assert.equal(made.body.user.area_id, ids.area);
+    assert.match(made.headers.get('set-cookie') || '', /refresh_token_patient=/);
+    const accountId = made.body.user.id;
+    const accountToken = made.body.access_token;
+
+    const status = (await api('GET', '/verification/status', { token: accountToken })).body.data;
+    assert.equal(status.phone_verified, true, 'the phone verified while ordering carries over');
+    assert.equal(status.id_document_accepted, true, 'the accepted ID carries over: no new upload');
+    const owned = await pool.query('SELECT patient_id FROM cases WHERE id = (SELECT case_id FROM id_document_uploads WHERE id = $1)',
+      [idUpload.body.data.id_document_token]);
+    assert.equal(owned.rows[0].patient_id, accountId, 'the order is on the new account');
+    const keys = (await pool.query(
+      `SELECT p.id_document_key AS account_key, c.guest_id_document_key AS order_key
+       FROM patients p, cases c WHERE p.id = $1 AND c.patient_id = $1`, [accountId])).rows[0];
+    assert.ok(keys.account_key && keys.account_key !== keys.order_key, 'the account holds its own copy of the ID file');
+
+    assert.equal((await api('GET', `/cases/track/${token}`)).status, 404, 'the tracking token is used up');
+    assert.equal((await api('POST', '/auth/order-account', { body: { tracking_token: token } })).status, 404);
+
+    // Sign-in with a phone code; no password exists to change.
+    const wrongCode = await api('POST', '/auth/phone-login', { body: { phone: '0771234500', code: '000000' } });
+    assert.ok(['INVALID_CODE', 'CODE_EXPIRED'].includes(wrongCode.body.code), JSON.stringify(wrongCode.body));
+    const signIn = await api('POST', '/auth/phone-login', { body: { phone: '+962 77 123 4500', code: await codeFor('0771234500') } });
+    assert.equal(signIn.status, 200, JSON.stringify(signIn.body));
+    assert.equal(signIn.body.user.id, accountId);
+    const noAccount = await api('POST', '/auth/phone-login', { body: { phone: '0771234599', code: await codeFor('0771234599') } });
+    assert.equal(noAccount.status, 404);
+    assert.equal(noAccount.body.code, 'NO_ACCOUNT');
+    const pw = await api('PUT', '/auth/change-password', {
+      token: signIn.body.access_token,
+      body: { current_password: 'x', new_password: 'Abcdef123', confirm_password: 'Abcdef123' },
+    });
+    assert.equal(pw.status, 409);
+    assert.equal(pw.body.code, 'NO_PASSWORD');
+
+    // An order whose phone already has an account: a fresh code is required, then it joins that account.
+    await setRules({ require_id: false, require_phone: false });
+    const joinToken = await guestOrder({ guest_phone: '079 000 0000' });
+    const needsCode = await api('POST', '/auth/order-account', { body: { tracking_token: joinToken } });
+    assert.equal(needsCode.status, 403);
+    assert.equal(needsCode.body.code, 'CODE_REQUIRED');
+    assert.equal(needsCode.body.details.phone_hint, '079****000');
+    const sent = await api('POST', '/auth/order-account/code', { body: { tracking_token: joinToken } });
+    assert.equal(sent.status, 200, JSON.stringify(sent.body));
+    assert.equal(sent.body.data.phone_hint, '079****000');
+    assert.equal(JSON.stringify(sent.body).includes('0790000000'), false, 'the number itself is never sent back');
+    const joined = await api('POST', '/auth/order-account', { body: { tracking_token: joinToken, code: sent.body.data.dev_code } });
+    assert.equal(joined.status, 200, JSON.stringify(joined.body));
+    assert.equal(joined.body.existing_account, true);
+    assert.equal(joined.body.user.id, ids.patient);
+    assert.equal(joined.body.user.email, 'patient@test.io');
+
+    // A new number that was never verified: a code first, then the account.
+    const freshToken = await guestOrder({ guest_phone: '0791239876', guest_name: 'Abu Sami' });
+    assert.equal((await api('POST', '/auth/order-account', { body: { tracking_token: freshToken } })).body.code, 'CODE_REQUIRED');
+    const freshCode = (await api('POST', '/auth/order-account/code', { body: { tracking_token: freshToken } })).body.data.dev_code;
+    const fresh = await api('POST', '/auth/order-account', { body: { tracking_token: freshToken, code: freshCode } });
+    assert.equal(fresh.status, 201, JSON.stringify(fresh.body));
+    assert.equal(fresh.body.user.full_name, 'Abu Sami');
+    const freshStatus = (await api('GET', '/verification/status', { token: fresh.body.access_token })).body.data;
+    assert.equal(freshStatus.phone_verified, true);
+    assert.equal(freshStatus.id_document_uploaded, false, 'no ID was sent with this order');
+
+    // Email sign-in is untouched and still refuses an account without an email.
+    assert.equal((await api('POST', '/auth/login', { body: { email: 'patient@test.io', password: 'Abc<12345', role: 'PATIENT' } })).status, 200);
+    await assert.rejects(
+      pool.query("INSERT INTO patients (full_name, phone) VALUES ('No Way In', '0790000999')"),
+      /patients_sign_in_check/,
+      'an account needs an email or a verified phone'
+    );
+  } finally {
+    await setRules({ require_id: false, require_phone: false });
+  }
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);

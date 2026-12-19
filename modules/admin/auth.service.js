@@ -41,6 +41,8 @@ async function issueSession(user, role) {
 async function changeUserPassword({ userId, role, currentPassword, newPassword }) {
   const user = await authRepo.findPasswordRowById(userId, role);
   if (!user) return { notFound: true };
+  // Accounts made from an order sign in with a phone code and have no password to change.
+  if (!user.password) return { noPassword: true };
   if (!(await bcrypt.compare(currentPassword, user.password))) return { invalidCurrentPassword: true };
 
   const hashedPassword = await bcrypt.hash(newPassword, 12);

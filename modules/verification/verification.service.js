@@ -284,6 +284,7 @@ async function applyGuestVerification(client, caseId, { guestPhone, phoneToken, 
 
 module.exports = {
   requirements,
+  jordanMobile,
   requestPhoneCode,
   confirmPhoneCode,
   phoneTokenMatches,

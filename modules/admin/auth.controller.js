@@ -5,6 +5,7 @@ const { blacklistToken } = require('../../utils/cache');
 const { toPublicMediaUrl } = require('../../utils/storage');
 const { ACCESS_TOKEN_TTL, REFRESH_TOKEN_TTL_DAYS } = require('../../middlewares/auth');
 const authService = require('./auth.service');
+const phoneAccounts = require('./phone-account.service');
 
 const { authRepo } = authService;
 
@@ -80,8 +81,9 @@ function presentUser(user, role) {
   return base;
 }
 
-function sessionResponse(res, { message, accessToken, user, role, status = 200 }) {
+function sessionResponse(res, { message, accessToken, user, role, status = 200, extra = {} }) {
   return res.status(status).json({
+    ...extra,
     message,
     access_token: accessToken,
     token_type: 'Bearer',
@@ -126,6 +128,46 @@ async function register(req, res) {
     role: 'PATIENT',
     status: 201,
   });
+}
+
+/** Starts a patient session for an account the phone code just proved. */
+async function startPatientSession(res, patientId) {
+  const user = await authRepo.findUserById(patientId, 'PATIENT');
+  const { accessToken, refreshToken } = await authService.issueSession(user, 'PATIENT');
+  setRefreshCookie(res, 'PATIENT', refreshToken);
+  return { accessToken, user };
+}
+
+/** Sends a code to the phone of a guest order; only a masked hint of the number comes back. */
+async function orderAccountCode(req, res) {
+  const data = await phoneAccounts.sendOrderAccountCode(req.body.tracking_token, req.ip);
+  return res.json({ data });
+}
+
+/** One tap after an order: the order's details become an account (or join the phone's account) and it signs in. */
+async function orderAccount(req, res) {
+  const { patientId, existing } = await phoneAccounts.createAccountFromOrder({
+    trackingToken: req.body.tracking_token,
+    code: req.body.code,
+  });
+  const { accessToken, user } = await startPatientSession(res, patientId);
+  audit(existing ? 'ORDER_ADDED_TO_ACCOUNT' : 'PATIENT_REGISTERED_FROM_ORDER', { userId: patientId, role: 'PATIENT', ip: req.ip });
+  return sessionResponse(res, {
+    message: existing ? 'Order added to your account' : 'Account created from your order',
+    accessToken,
+    user,
+    role: 'PATIENT',
+    status: existing ? 200 : 201,
+    extra: { existing_account: existing },
+  });
+}
+
+/** Patient sign-in with a code sent to their phone (WhatsApp, then SMS). */
+async function phoneLogin(req, res) {
+  const patientId = await phoneAccounts.phoneLogin({ phone: req.body.phone, code: req.body.code });
+  const { accessToken, user } = await startPatientSession(res, patientId);
+  audit('LOGIN_SUCCESS', { userId: patientId, role: 'PATIENT', ip: req.ip, details: 'phone code' });
+  return sessionResponse(res, { message: 'Login successful', accessToken, user, role: 'PATIENT' });
 }
 
 async function refresh(req, res) {
@@ -226,6 +268,9 @@ async function changePassword(req, res) {
   });
 
   if (result.notFound) return res.status(404).json({ message: 'User not found', code: 'USER_NOT_FOUND' });
+  if (result.noPassword) {
+    return res.status(409).json({ message: 'This account signs in with a code sent to the phone', code: 'NO_PASSWORD' });
+  }
   if (result.invalidCurrentPassword) {
     return res.status(403).json({ message: 'Current password is incorrect', code: 'INVALID_CURRENT_PASSWORD' });
   }
@@ -239,6 +284,9 @@ async function changePassword(req, res) {
 module.exports = {
   login,
   register,
+  orderAccountCode,
+  orderAccount,
+  phoneLogin,
   refresh,
   logout,
   logoutAll,

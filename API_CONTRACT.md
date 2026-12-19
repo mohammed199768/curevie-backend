@@ -22,7 +22,10 @@ Points, coupons, workflow stages/tasks, lab result entry and culture results no 
 | POST | `/auth/refresh` | **Header `X-Auth-Role: ADMIN\|PROVIDER\|PATIENT` is required.** Refresh token lives in an httpOnly cookie `refresh_token_<role>` scoped to `/api/v1/auth`; send with `withCredentials: true`. → `{ access_token }`. 401 codes: `NO_TOKEN`, `INVALID_REFRESH_TOKEN`, `REFRESH_TOKEN_EXPIRED`, `TOKEN_REUSE_DETECTED`, `ACCOUNT_INACTIVE` → redirect to login. |
 | POST | `/auth/logout` | Works with or without a valid access token; send `X-Auth-Role` + cookie. |
 | POST | `/auth/logout-all` | auth required |
-| PUT | `/auth/change-password` | `{ current_password, new_password, confirm_password }`. All sessions are revoked → log in again. |
+| PUT | `/auth/change-password` | `{ current_password, new_password, confirm_password }`. All sessions are revoked → log in again. 409 `NO_PASSWORD` for an account made from an order (it signs in with a phone code). |
+| POST | `/auth/order-account/code` | guest, `{ tracking_token }` → `{ data: { expires_in, channel, phone_hint } }`. Sends a 6-digit code to the order's phone; the number itself is never returned (`phone_hint` like `079****567`). Same rate limit as register. |
+| POST | `/auth/order-account` | guest, `{ tracking_token, code? }` → 201 (new account) or 200 (order joined an account that already uses this phone), login shape plus `existing_account`, refresh cookie set. The order moves onto the account and its tracking token stops working. Without `code`: allowed only for a new account whose phone was verified while ordering (last 30 min); otherwise 403 `CODE_REQUIRED` with `details.phone_hint`. Other codes: 404 `NOT_FOUND`, 409 `ALREADY_CLAIMED`, 409 `MULTIPLE_ACCOUNTS`, and the phone-code errors (`INVALID_CODE`, `CODE_EXPIRED`, `TOO_MANY_ATTEMPTS`). The new account has no email and no password; name, phone, area, address and an accepted ID check are copied from the order (the ID file is copied, never shared). |
+| POST | `/auth/phone-login` | `{ phone, code }` (patients only; request the code with `POST /verification/phone/request`) → login shape, refresh cookie set. 404 `NO_ACCOUNT`, 409 `MULTIPLE_ACCOUNTS`, phone-code errors. Rate limited like login. |
 | GET | `/auth/me` | current user (shape below) |
 
 Ending sessions takes effect at once: change-password, logout-all, disabling or deleting a provider, and
@@ -34,6 +37,7 @@ which fails, and send the user to login.
 - ADMIN `{ id, email, role, full_name }`
 - PROVIDER `{ id, email, role, full_name, type, is_active, is_available, phone, avatar_url }`
 - PATIENT `{ id, email, role, full_name, phone, secondary_phone, address, area_id, date_of_birth, gender, is_vip, vip_discount, avatar_url }`
+  (`email` is `null` for accounts made from an order; `patients` has a CHECK that every account has an email or a verified phone)
 
 `total_points` was removed. `avatar_url` / `image_url` are absolute URLs (or null) — use them directly as `src`.
 They point to `GET /api/v1/media/<folder>/<uuid>.<ext>`: public, no auth, cached for a year (file names are never reused).

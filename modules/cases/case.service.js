@@ -1316,28 +1316,41 @@ async function trackCase(token) {
   return getTrackingView(caseId);
 }
 
+/**
+ * Finds the guest order behind a tracking token and locks it (inside the caller's transaction).
+ * Throws 404 for an unknown or already-consumed token and 409 when the order already has an account.
+ */
+async function lockGuestCaseByTrackingToken(client, token) {
+  const caseId = await caseRepo.findCaseIdByTrackingHash(hashToken(token), client);
+  if (!caseId) throw notFound();
+  const caseRow = await caseRepo.lockCase(caseId, client);
+  if (caseRow.patient_id) throw new AppError('This order already belongs to an account', 409, 'ALREADY_CLAIMED');
+  return caseRow;
+}
+
+/** Moves a locked guest order onto a patient account: chat rooms with its providers and a lifecycle event. */
+async function attachGuestCase(client, caseId, patientId) {
+  await caseRepo.claimGuestCase(caseId, patientId, client);
+  const services = await caseRepo.getServiceStatuses(caseId, client);
+  for (const service of services) {
+    if (service.provider_id && service.status !== SERVICE_STATUS.CANCELLED) {
+      await chatRepo.upsertRoom({ caseServiceId: service.id, patientId, providerId: service.provider_id }, client);
+    }
+  }
+  await caseRepo.addLifecycleEvent({
+    case_id: caseId,
+    actor_id: patientId,
+    actor_role: 'PATIENT',
+    event_type: 'CASE_CLAIMED',
+  }, client);
+}
+
 /** Attaches a guest order to the logged-in patient who holds its tracking token. */
 async function claimCase(patient, token) {
   const claimed = await withTransaction(async (client) => {
-    const caseId = await caseRepo.findCaseIdByTrackingHash(hashToken(token), client);
-    if (!caseId) throw notFound();
-    const caseRow = await caseRepo.lockCase(caseId, client);
-    if (caseRow.patient_id) throw new AppError('This order already belongs to an account', 409, 'ALREADY_CLAIMED');
-
-    await caseRepo.claimGuestCase(caseId, patient.id, client);
-    const services = await caseRepo.getServiceStatuses(caseId, client);
-    for (const service of services) {
-      if (service.provider_id && service.status !== SERVICE_STATUS.CANCELLED) {
-        await chatRepo.upsertRoom({ caseServiceId: service.id, patientId: patient.id, providerId: service.provider_id }, client);
-      }
-    }
-    await caseRepo.addLifecycleEvent({
-      case_id: caseId,
-      actor_id: patient.id,
-      actor_role: 'PATIENT',
-      event_type: 'CASE_CLAIMED',
-    }, client);
-    return caseId;
+    const caseRow = await lockGuestCaseByTrackingToken(client, token);
+    await attachGuestCase(client, caseRow.id, patient.id);
+    return caseRow.id;
   });
 
   return getCaseDetail(claimed, patient);
@@ -1402,5 +1415,7 @@ module.exports = {
   rateService,
   trackCase,
   claimCase,
+  lockGuestCaseByTrackingToken,
+  attachGuestCase,
   getProviderRatings,
 };
