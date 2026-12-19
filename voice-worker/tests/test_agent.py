@@ -71,7 +71,7 @@ def call(tool, *args, **kwargs):
 def test_tools_have_schemas():
     agent, *_ = make()
     names = {t.info.name for t in agent.tools}
-    assert names == {"get_booking_rules", "search_services", "find_area", "update_order", "get_order", "request_phone_code",
+    assert names == {"get_booking_rules", "search_services", "ask_curevie", "find_area", "update_order", "get_order", "request_phone_code",
                      "check_phone_code", "request_id_photo", "order_summary", "send_order"}
     for tool in agent.tools:
         schema = llm.utils.build_legacy_openai_schema(tool)["function"]

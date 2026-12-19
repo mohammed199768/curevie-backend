@@ -11,6 +11,7 @@ const catalog = require('./catalog');
 const livekit = require('./livekit');
 const brain = require('./brain');
 const voiceTools = require('./voice-tools');
+const knowledge = require('./knowledge');
 
 // A session nobody joined within this time, or that outlived its limit by this much, no longer counts as active.
 const UNCLAIMED_GRACE_SECONDS = 120;
@@ -166,6 +167,7 @@ async function claimSession(sessionId) {
     keys,
     rules: await voiceTools.rules(),
     signedIn: Boolean(session.patient_id),
+    offer: await knowledge.overview().catch(() => null),
   });
 }
 

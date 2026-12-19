@@ -36,6 +36,8 @@ server.listen(PORT, async () => {
     alertStartup(PORT);
     // Official WhatsApp details from the database, and the company number linked by QR (if any).
     require('./utils/messaging').init().catch((err) => logger.warn('WHATSAPP_INIT_FAILED', { message: err.message }));
+    // The voice assistant's knowledge search: catalog index and missing embeddings, in the background.
+    require('./modules/assistant/knowledge').warm();
   } catch (err) {
     logger.error('PostgreSQL connection test failed on startup', { message: err.message });
     process.exit(1);

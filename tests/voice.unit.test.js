@@ -91,3 +91,54 @@ test('the served brain carries the prompt in Sara order, the stamped providers a
   assert.equal(sha256, require('crypto').createHash('sha256').update(JSON.stringify(body)).digest('hex'));
   assert.ok(out.emergency_words.includes('chest pain'));
 });
+
+test('Arabic search words: one form for catalog and speech, clitics off, everyday words map to catalog words', () => {
+  const arabic = require('../modules/assistant/arabic');
+  assert.equal(arabic.normalize('إبرة العضَل'), 'ابره العضل');
+  assert.equal(arabic.normalize('مرحلة ١-٢'), 'مرحله 1 2');
+  assert.equal(arabic.stem('بالجروح'), 'جروح');
+  assert.equal(arabic.stem('والتحاليل'), 'تحاليل');
+  assert.deepEqual(arabic.queryTerms('كنت بدي ممرض لعندي').terms, ['ممرض'], 'filler words are dropped');
+  assert.ok(arabic.queryTerms('ممرض').expanded.includes('تمريض'));
+  assert.ok(arabic.queryTerms('غيار جرح').expanded.includes('ضماد'));
+  assert.ok(arabic.queryTerms('ابرة').expanded.includes('حقن'));
+  assert.ok(arabic.similarity('تمريض', 'تمريضيه') > 0.55);
+});
+
+test('knowledge search ranks by everyday words without the meaning model, and keeps facts apart from services', async () => {
+  const knowledge = require('../modules/assistant/knowledge');
+  const { makeDoc, setState } = knowledge._test;
+  const docs = [
+    makeDoc({ key: 'S:1', type: 'SERVICE', id: 1, kind: 'NURSING', nameAr: 'العناية بالجروح وتغيير الضماد (مرحلة ١-٢)', category: 'تمريض', price: 25.15 }),
+    makeDoc({ key: 'S:2', type: 'SERVICE', id: 2, kind: 'NURSING', nameAr: 'حقن عضلي أو تحت الجلد', category: 'تمريض', price: 8.15 }),
+    makeDoc({ key: 'S:3', type: 'SERVICE', id: 3, kind: 'MEDICAL', nameAr: 'زيارة طبيب إلى المنزل', category: 'زيارات طبية', price: 35.45 }),
+    makeDoc({ key: 'S:4', type: 'SERVICE', id: 4, kind: 'RADIOLOGY', nameAr: 'أشعة سينية للصدر', category: 'أشعة', price: 30 }),
+    makeDoc({ key: 'F:hours', type: 'FACT', id: 'hours', kind: 'FACT', nameAr: 'ساعات العمل والتواصل', description: 'الفريق متاح يومياً من الساعة ثمانية الصبح لعشرة بالليل' }),
+  ];
+  const df = new Map();
+  for (const d of docs) for (const t of d.terms) df.set(t, (df.get(t) || 0) + 1);
+  setState({ docs, df, byKey: new Map(docs.map((d) => [d.key, d])), signature: 'test' });
+  const first = async (q, types) => (await knowledge.search(q, { semantic: false, ...(types ? { types } : {}) }))[0]?.id;
+  assert.equal(await first('بدي حدا يغير على جرح امي'), 1);
+  assert.equal(await first('ابرة بالعضل'), 2);
+  assert.equal(await first('دكتور على البيت'), 3);
+  assert.equal(await first('صورة للصدر'), 4);
+  assert.equal(await first('ساعات العمل'), undefined, 'facts are not services');
+  assert.equal(await first('قديش ساعات العمل عندكم', ['FACT']), 'hours');
+  assert.deepEqual(await knowledge.search('طيارة', { semantic: false }), [], 'no real match, no result');
+});
+
+test('the brain lists what Curevie offers before the persona when an overview is given', () => {
+  const out = brain.compose({
+    session: { id: 's1', language: 'ar', page: '/ar' },
+    config: catalog.DEFAULT_CONFIG,
+    keys: {},
+    rules: { require_phone: true, require_id: false },
+    signedIn: false,
+    offer: 'Nursing: العناية بالجروح.',
+  });
+  const offer = out.prompt.indexOf('## What Curevie offers');
+  assert.ok(offer > out.prompt.indexOf('## Health limits') && offer < out.prompt.indexOf('## Persona'));
+  assert.match(out.prompt, /ask_curevie/);
+  assert.doesNotMatch(brain.compose({ session: { id: 's', language: 'ar' }, config: catalog.DEFAULT_CONFIG, keys: {}, rules: {}, signedIn: false }).prompt, /## What Curevie offers/);
+});

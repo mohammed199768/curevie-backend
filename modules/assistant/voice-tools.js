@@ -20,6 +20,7 @@ const { ITEM_CATALOG, MAX_ITEMS_PER_CASE, RECIPIENT_GENDERS, RECIPIENT_AGE_GROUP
 const messaging = require('../../utils/messaging');
 const speech = require('./speech');
 const confirmGate = require('./confirm-gate');
+const knowledge = require('./knowledge');
 
 const settingsRepo = new SettingsRepository(pool);
 
@@ -42,9 +43,8 @@ async function rules() {
   };
 }
 
-// Arabic and English search words: «تحليل» finds «تحاليل», alef forms are equal.
+// Area search words: alef forms are equal.
 const searchPattern = (query) => `%${String(query).trim().replace(/[أإآ]/g, 'ا').replace(/[%_]/g, '')}%`;
-const nameSql = (alias) => `translate(COALESCE(${alias}.name_ar, '') || ' ' || COALESCE(${alias}.name_en, '') || ' ' || ${alias}.name, 'أإآ', 'ااا')`;
 
 function addRefs(draft, prefix, rows, toTarget) {
   const refs = { ...(draft.refs || {}) };
@@ -182,7 +182,8 @@ async function draftView(session, draft, patient) {
 
 const schemas = {
   get_booking_rules: Joi.object({}),
-  search_services: Joi.object({ query: Joi.string().trim().min(1).max(80).required() }),
+  search_services: Joi.object({ query: Joi.string().trim().min(1).max(120).required() }),
+  ask_curevie: Joi.object({ question: Joi.string().trim().min(1).max(200).required() }),
   find_area: Joi.object({ query: Joi.string().trim().min(1).max(60).required() }),
   update_order: Joi.object({
     add_items: Joi.array().items(Joi.string().pattern(/^[SP]\d{1,4}$/)).max(MAX_ITEMS_PER_CASE),
@@ -215,43 +216,51 @@ const handlers = {
     return ok({ ...r, lab_home_visit_fee: priceView(r.lab_home_visit_fee) });
   },
 
+  // Hybrid knowledge search (knowledge.js): the caller's everyday words and their meaning meet the catalog's names.
   async search_services(session, draft, patient, { query }) {
     const language = session.language === 'en' ? 'en' : 'ar';
-    const pattern = searchPattern(query);
-    const [services, packages] = await Promise.all([
-      pool.query(
-        `SELECT s.id, s.name, s.name_ar, s.name_en, s.price, s.service_kind AS kind, s.is_vip_exclusive
-           FROM services s
-          WHERE s.is_active = TRUE AND s.system_key IS NULL AND ${nameSql('s')} ILIKE $1
-          ORDER BY s.name LIMIT 6`,
-        [pattern]
-      ),
-      pool.query(
-        `SELECT p.id, p.name, p.name_ar, p.name_en, p.total_cost AS price, p.is_vip_exclusive
-           FROM packages p
-          WHERE p.is_active = TRUE AND ${nameSql('p')} ILIKE $1
-          ORDER BY p.times_ordered DESC NULLS LAST, p.name LIMIT 4`,
-        [pattern]
-      ),
-    ]);
-    const visible = (row) => !row.is_vip_exclusive || patient?.is_vip;
-    const rows = [
-      ...services.rows.filter(visible).map((row) => ({ ...row, type: 'SERVICE' })),
-      ...packages.rows.filter(visible).map((row) => ({ ...row, type: 'PACKAGE', kind: 'PACKAGE' })),
-    ];
+    const found = await knowledge.search(query, { types: ['SERVICE', 'PACKAGE'], limit: 8 });
+    const rows = found.filter((d) => !d.vip || patient?.is_vip).slice(0, 6);
+    // Best first; each result gets a ref (S# for a service, P# for a package) the model passes to update_order.
     let next = draft;
-    const results = [];
-    for (const type of ['SERVICE', 'PACKAGE']) {
-      const added = addRefs(next, type === 'SERVICE' ? 'S' : 'P', rows.filter((r) => r.type === type), (r) => ({ type, id: r.id }));
+    const results = rows.map((row) => {
+      const added = addRefs(next, row.type === 'SERVICE' ? 'S' : 'P', [row], (r) => ({ type: r.type, id: r.id }));
       next = added.draft;
-      added.out.forEach(({ ref, row }) => results.push({
-        ref,
-        name: localizedName(row, language),
+      const [nameAr, nameEn] = [row.name_ar, row.name_en];
+      return {
+        ref: added.out[0].ref,
+        name: localizedName({ name_ar: nameAr, name_en: nameEn }, language),
         kind: row.kind,
+        group: row.category ? (row.category.split(' / ')[language === 'en' ? 1 : 0] || row.category) : undefined,
+        about: row.description ? row.description.slice(0, 160) : undefined,
+        fasting: row.fasting ? true : undefined,
         price: priceView(row.price),
-      }));
+      };
+    });
+    if (!results.length) {
+      return {
+        ...fail('NOTHING_FOUND', 'Nothing matched. Ask what exactly they need in other words, or name the closest kinds from "What Curevie offers"; never invent a service.'),
+        draft: next,
+      };
     }
-    return { ...ok({ results, total_found: results.length }), draft: next };
+    return { ...ok({ results }), draft: next };
+  },
+
+  // Questions about Curevie itself (how it works, hours, payment, reports, insurance…): the written facts, plus the
+  // booking rules' amounts when they are asked about.
+  async ask_curevie(session, draft, patient, { question }) {
+    const facts = await knowledge.search(question, { types: ['FACT'], limit: 2 });
+    const r = await rules();
+    return ok({
+      answers: facts.map((f) => ({ topic: f.name_ar, text: f.description })),
+      rules: {
+        lab_home_visit_fee: priceView(r.lab_home_visit_fee),
+        cliq_available: r.cliq_available,
+        phone_code_required: r.require_phone,
+        id_photo_required: r.require_id,
+      },
+      guidance: facts.length ? 'Answer in your own short words from these texts only.' : 'No written answer: say the team will answer this when they call.',
+    });
   },
 
   async find_area(session, draft, patient, { query }) {

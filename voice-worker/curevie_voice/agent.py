@@ -96,13 +96,25 @@ class CurevieAgent(Agent):
 
     @function_tool
     async def search_services(self, query: str) -> str:
-        """Find services, lab tests or packages by name (Arabic or English), e.g. «تحليل دم», «ممرض», «أشعة».
-        Results have a ref (S1, P2) to add with update_order, a name and a price with spoken words.
+        """Find services, lab tests or packages in Curevie's catalog by what the person needs, in their own words
+        (Arabic or English), e.g. «ممرض يغير على جرح», «إبرة», «صورة صدر», «فحص سكري». Best match first.
+        Results have a ref (S1, P2) to add with update_order, a name, its kind and group, a short "about", whether it
+        needs fasting, and a price with spoken words.
 
         Args:
-            query: a few words of what the person needs
+            query: what the person needs, in their words
         """
         return _for_model(await self._tool("search_services", {"query": query}))
+
+    @function_tool
+    async def ask_curevie(self, question: str) -> str:
+        """Answer a question about Curevie itself, not a service: how it works, working hours and contact, payment
+        (cash, CliQ), the report after a visit, insurance for lab tests, who comes, how fast, why a phone code or ID.
+
+        Args:
+            question: the person's question, in their words
+        """
+        return _for_model(await self._tool("ask_curevie", {"question": question}))
 
     @function_tool
     async def find_area(self, query: str) -> str:
