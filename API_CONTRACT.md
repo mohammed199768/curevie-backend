@@ -535,9 +535,12 @@ Audio runs on the self-hosted LiveKit (`wss://api.curevie.net`, see architecture
 - `GET /assistant/status` (public) -> `{ data: { available, max_minutes } }`. `available` = switched on, every needed key
   tested OK, budget left, and LiveKit configured on the server. The patient site shows its voice button only then.
 - `POST /assistant/sessions` (guest or patient token; guest rate limit; browsers from our own origins only, else 403
-  `CORS_BLOCKED`) body `{ consent: true, page?, language?: ar|en }` -> 201 `{ data: { session_id, url, token, max_minutes } }`.
+  `CORS_BLOCKED`) body `{ consent: true, page?, language?: ar|en, page_tools?: 0-9 }` -> 201 `{ data: { session_id, url, token, max_minutes } }`.
   `token` is a LiveKit join ticket for room `cv-<session_id>` (microphone only, valid 5 min; a session nobody joins is closed after 2 min) that also dispatches the
   agent `curevie-voice`. A signed-in patient's session (and order) belongs to the account.
+  `page_tools` is the version of the page tools the page understands (patient site `lib/voice/page-tools.ts`): with 1+
+  and a guest, the assistant fills the booking popup on the visitor's screen and the visitor sends the order; without
+  it (or signed in) the assistant takes the order by voice.
   Errors: 400 without `consent: true`; 503 `ASSISTANT_UNAVAILABLE` (off, not ready, or the daily/monthly cap reached);
   503 `ASSISTANT_BUSY` (concurrent calls cap); 429 `TOO_MANY_SESSIONS` (calls per device per hour).
 - **Worker routes** `POST /assistant/worker/sessions/:id/...`: only for the voice worker inside Docker, with

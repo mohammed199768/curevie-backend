@@ -15,11 +15,11 @@ import time
 from typing import Any
 
 from livekit import rtc
-from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli
+from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, cli, llm
 from livekit.plugins import silero
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
 
-from .agent import CurevieAgent, DialogueState, PageBridge
+from .agent import MODE_TOOLS, CurevieAgent, DialogueState, PageBridge, spoken_digits
 from .backend import Backend, BackendError, BrainError
 from .providers import build_llm, build_stt, build_tts
 from .speech import speak_phones
@@ -72,7 +72,9 @@ async def entrypoint(ctx: JobContext) -> None:
             vad=vad,
             turn_handling={
                 "turn_detection": MultilingualModel(),
-                # Older callers: a longer wait before the turn ends (Sara starts at 0.30–1.60 s).
+                # Older callers: a longer wait before the turn ends (Sara starts at 0.30–1.60 s). The model has no
+                # Arabic, so an Arabic turn ends min_delay after the last speech, once the final transcript is in
+                # (measured 2026-12-19: ~0.6 s; the reply is then waiting on the model's first token, ~1.2 s).
                 "endpointing": {"min_delay": 0.5, "max_delay": 3.0},
             },
             tts_text_transforms=["filter_markdown", "filter_emoji", speak_phones],
@@ -96,9 +98,49 @@ async def entrypoint(ctx: JobContext) -> None:
         if role in ("user", "assistant") and getattr(item, "text_content", None):
             transcript.append({"role": role, "text": item.text_content[:4000],
                                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+            # Where a turn's time went (seconds), for tuning the reply delay: never what was said.
+            timings = {k: round(v, 2) for k, v in (getattr(item, "metrics", None) or {}).items()
+                       if isinstance(v, (int, float)) and not k.endswith("_at")}
+            if timings:
+                log.info("session %s %s turn timings: %s", session_id[:8], role, json.dumps(timings))
 
     page = PageBridge(ctx.room, state)
     agent = CurevieAgent(brain=brain, backend=backend, state=state, page=page)
+    # The mode's tools only: order tools by voice, or page tools that work the form on the visitor's screen.
+    allowed = MODE_TOOLS.get(brain.get("mode") or "voice", MODE_TOOLS["voice"])
+    await agent.update_tools([tool for tool in agent.tools if tool.info.name in allowed])
+
+    # What the page reports that the caller should hear about, when no tool was waiting for it. The page's own text
+    # is never put in an instruction (it is the visitor's browser): the model reads the screen with read_page.
+    page_lines = {
+        "phone_verified": "The phone code was accepted on the screen. Tell them briefly and go on with the next step.",
+        "code_error": "The phone code step shows an error on the screen. Call read_page and explain it simply.",
+        "id_accepted": "The ID photo arrived and was accepted. Thank them and go on with the next step.",
+        "id_failed": "The ID photo was not accepted. Ask them to take it again in good light with the whole card showing.",
+        "order_error": "Sending the order did not work and the screen shows why. Call read_page and explain it simply.",
+    }
+
+    async def page_event(data: rtc.RpcInvocationData) -> str:
+        if data.caller_identity != state.visitor_identity:
+            return json.dumps({"ok": False})
+        try:
+            event = json.loads(data.payload or "{}")
+        except ValueError:
+            event = {}
+        kind = event.get("type") if isinstance(event, dict) else None
+        if not isinstance(kind, str) or page.deliver(event):
+            return json.dumps({"ok": True})
+        if kind == "order_sent":
+            state.order_sent = True
+            number = spoken_digits(event.get("reference") or "")
+            session.generate_reply(instructions=(
+                "The caller sent the order from the form and it went through."
+                + (f" Its number, in words: {number}. Say the number with exactly these words." if number else "")
+                + " Tell them the team will contact them to arrange the visit, and that the screen now shows how to"
+                  " follow the order and a button to make an account from it."))
+        elif kind in page_lines:
+            session.generate_reply(instructions=page_lines[kind])
+        return json.dumps({"ok": True})
 
     async def id_photo_done(data: rtc.RpcInvocationData) -> str:
         if data.caller_identity != state.visitor_identity:
@@ -131,6 +173,7 @@ async def entrypoint(ctx: JobContext) -> None:
 
     await ctx.connect()
     ctx.room.local_participant.register_rpc_method("curevie.id_photo_done", id_photo_done)
+    ctx.room.local_participant.register_rpc_method("curevie.page_event", page_event)
     visitor = await ctx.wait_for_participant()
     if not visitor.identity.startswith("visitor-"):
         end.update(reason="WRONG_PARTICIPANT", failed=True)
@@ -140,6 +183,23 @@ async def entrypoint(ctx: JobContext) -> None:
 
     await session.start(agent, room=ctx.room)
     session.say(brain.get("greeting") or "", allow_interruptions=True)
+
+    async def warm_model() -> None:
+        """One short request while the greeting plays: it puts the prompt and tools in Claude's cache, so the
+        first real answer reads them from there (measured: first token in ~0.6 s instead of ~1.4 s). Its reply is
+        not spoken; it is read to the end so its tokens are metered like any other request."""
+        try:
+            warm = llm.ChatContext.empty()
+            warm.add_message(role="system", content=brain["prompt"])
+            warm.add_message(role="user", content="مرحبا")
+            async with session.llm.chat(chat_ctx=warm, tools=agent.tools) as stream:
+                async for _ in stream:
+                    pass
+        except Exception as err:  # the call goes on without it
+            log.info("session %s: model warm-up skipped: %s", session_id[:8], err)
+
+    warm_task = (asyncio.create_task(warm_model())
+                 if (brain["llm"].get("primary") or {}).get("provider") == "ANTHROPIC" else None)
 
     async def stop_with(line: str, reason: str) -> None:
         end["reason"] = reason
@@ -168,7 +228,7 @@ async def entrypoint(ctx: JobContext) -> None:
                 await stop_with(text("budget"), answer.get("reason") or "BUDGET")
                 return
 
-    tasks = [asyncio.create_task(time_limit()), asyncio.create_task(usage_loop())]
+    tasks = [t for t in (asyncio.create_task(time_limit()), asyncio.create_task(usage_loop()), warm_task) if t]
 
     @session.on("close")
     def _closed(ev: Any) -> None:

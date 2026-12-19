@@ -75,8 +75,10 @@ def build_stt(brain: dict[str, Any], vad: Any) -> stt.STT:
         engines.append(soniox.STT(api_key=keys["SONIOX"], params=soniox.STTOptions(
             model=cfg.get("soniox_model", "stt-rt-v6"),
             language_hints=["ar", "en"] if language == "ar" else ["en", "ar"],
-            # Older callers pause mid-sentence: give them time before the turn ends.
-            max_endpoint_delay_ms=2500,
+            # How long Soniox waits for more words when a sentence sounds unfinished, before it gives the final
+            # transcript (the reply cannot start without it). Older callers pause mid-sentence, so it is above the
+            # quickest setting; at 2500 such a turn took ~5 s to answer (measured 2026-12-19), so it is 1500.
+            max_endpoint_delay_ms=1500,
         )))
     if "elevenlabs" in cfg["mode"] and keys.get("ELEVENLABS"):
         engines.append(elevenlabs.STT(api_key=keys["ELEVENLABS"], model=cfg.get("elevenlabs_model", "scribe_v3_live"),

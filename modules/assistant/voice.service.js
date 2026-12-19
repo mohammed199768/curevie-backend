@@ -67,7 +67,7 @@ async function status() {
  * Refusals: ASSISTANT_UNAVAILABLE (off, not ready, over budget), ASSISTANT_BUSY (concurrent cap),
  * TOO_MANY_SESSIONS (per-IP cap).
  */
-async function startSession({ ip, patientId, page, language }) {
+async function startSession({ ip, patientId, page, language, pageTools = 0 }) {
   const { config, ready } = await availability();
   if (!config.enabled || !ready) throw new AppError('The voice assistant is not available', 503, 'ASSISTANT_UNAVAILABLE');
   await sweep(config.limits.max_minutes_per_session * 60);
@@ -102,10 +102,11 @@ async function startSession({ ip, patientId, page, language }) {
       tts: { model: config.tts.model, fallback_model: config.tts.fallback_model, voice_id: config.tts.voice_id },
     };
     const { rows } = await client.query(
-      `INSERT INTO assistant_sessions (patient_id, page, status, providers, ip_hash, consent_at, language)
-       VALUES ($1, $2, 'ACTIVE', $3::jsonb, $4, NOW(), $5)
+      `INSERT INTO assistant_sessions (patient_id, page, status, providers, ip_hash, consent_at, language, page_tools)
+       VALUES ($1, $2, 'ACTIVE', $3::jsonb, $4, NOW(), $5, $6)
        RETURNING id`,
-      [patientId || null, page || null, JSON.stringify(providers), hash, language === 'en' ? 'en' : 'ar']
+      [patientId || null, page || null, JSON.stringify(providers), hash, language === 'en' ? 'en' : 'ar',
+        Number(pageTools) || 0]
     );
     session = rows[0];
     const room = `cv-${session.id}`;
@@ -148,7 +149,7 @@ async function claimSession(sessionId) {
   const { rows } = await pool.query(
     `UPDATE assistant_sessions SET claimed_at = NOW()
       WHERE id = $1 AND status = 'ACTIVE' AND claimed_at IS NULL
-      RETURNING id, patient_id, page, language, providers`,
+      RETURNING id, patient_id, page, language, providers, page_tools`,
     [sessionId]
   );
   const session = rows[0];
@@ -168,6 +169,9 @@ async function claimSession(sessionId) {
     rules: await voiceTools.rules(),
     signedIn: Boolean(session.patient_id),
     offer: await knowledge.overview().catch(() => null),
+    // Guests on a page that understands the page tools get the form filled on their screen; signed-in patients
+    // keep ordering by voice (their saved details are used, and their order page is not wired to the tools yet).
+    mode: session.page_tools >= 1 && !session.patient_id ? 'page' : 'voice',
   });
 }
 

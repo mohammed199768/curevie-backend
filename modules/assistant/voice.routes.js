@@ -5,6 +5,7 @@
  * Visitors (www.curevie.net):
  *   GET  /status                          is the voice button shown? { available, max_minutes }
  *   POST /sessions                        start a call after consent → { session_id, url, token, max_minutes }
+ *                                         body: { consent, page, language, page_tools } (page_tools: see brain.js modes)
  *
  * Voice worker only (Bearer ASSISTANT_WORKER_TOKEN; nginx also refuses /api/v1/assistant/worker/ from outside):
  *   POST /worker/sessions/:id/claim       take the session once → the served brain (prompt, providers, keys)
@@ -38,6 +39,8 @@ const startSchema = Joi.object({
   consent: Joi.boolean().valid(true).required(),
   page: Joi.string().trim().max(200).allow(''),
   language: Joi.string().valid('ar', 'en').default('ar'),
+  // The version of the page tools this page understands (the assistant can then work the booking form on screen).
+  page_tools: Joi.number().integer().min(0).max(9).default(0),
 });
 
 router.post(
@@ -49,7 +52,9 @@ router.post(
     // Browsers only, from our own site.
     if (!isOriginAllowed(req.headers.origin)) throw new AppError('Origin not allowed', 403, 'CORS_BLOCKED');
     const patientId = req.user?.role === 'PATIENT' ? req.user.id : null;
-    const data = await voice.startSession({ ip: req.ip, patientId, page: req.body.page, language: req.body.language });
+    const data = await voice.startSession({
+      ip: req.ip, patientId, page: req.body.page, language: req.body.language, pageTools: req.body.page_tools,
+    });
     res.setHeader('Cache-Control', 'no-store');
     return res.status(201).json({ data });
   })

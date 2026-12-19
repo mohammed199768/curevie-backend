@@ -1902,6 +1902,31 @@ test('voice engine: consented session, one worker claim, tools build a real orde
     const mine = await api('POST', '/assistant/sessions', { token: tokens.patient, body: { consent: true }, headers: origin });
     assert.equal(mine.status, 201, JSON.stringify(mine.body));
     assert.equal((await pool.query('SELECT patient_id FROM assistant_sessions WHERE id = $1', [mine.body.data.session_id])).rows[0].patient_id, ids.patient);
+    assert.equal(brain.mode, 'voice', 'a page without the page tools gets the order taken by voice');
+
+    // A guest on a page that understands the page tools: the assistant works the form on their screen. No order
+    // tools are named to the model, and a ref becomes something the screen can show without the model seeing ids.
+    const screenStart = await api('POST', '/assistant/sessions', { body: { consent: true, page: '/ar', language: 'ar', page_tools: 1 }, headers: origin });
+    assert.equal(screenStart.status, 201, JSON.stringify(screenStart.body));
+    const screenId = screenStart.body.data.session_id;
+    const screenBrain = (await worker(`/${screenId}/claim`)).body.data;
+    assert.equal(screenBrain.mode, 'page');
+    assert.match(screenBrain.prompt, /choose_service/);
+    assert.match(screenBrain.prompt, /Now in Amman: \w+ \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+    assert.doesNotMatch(screenBrain.prompt, /update_order|send_order|order_summary/);
+    const screenTool = async (name, args = {}) => (await worker(`/${screenId}/tools/${name}`, { args })).body.data;
+    const hit = (await screenTool('search_services', { query: 'CBC' })).data.results.find((r) => r.name === 'CBC');
+    const picked = await screenTool('resolve_ref', { ref: hit.ref });
+    assert.equal(picked.ok, true, JSON.stringify(picked));
+    assert.equal(picked.page.entry.type, 'service');
+    assert.match(picked.page.entry.id, /^[0-9a-f-]{36}$/);
+    assert.equal(picked.page.entry.service_kind, 'LAB');
+    assert.ok(picked.data.price.spoken && !JSON.stringify(picked.data).includes(picked.page.entry.id), 'no id for the model');
+    const place = (await screenTool('find_area', { query: 'Abdoun' })).data.areas[0];
+    const where = await screenTool('resolve_ref', { ref: place.ref });
+    assert.equal(where.ok, true, JSON.stringify(where));
+    assert.match(where.page.area.id, /^[0-9a-f-]{36}$/);
+    assert.equal((await screenTool('resolve_ref', { ref: 'S99' })).status, 'UNKNOWN_REF');
   } finally {
     keyTests.testKey = realTest;
     for (const name of ['LIVEKIT_API_KEY', 'LIVEKIT_API_SECRET', 'ASSISTANT_WORKER_TOKEN']) {

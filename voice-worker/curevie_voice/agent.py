@@ -9,20 +9,29 @@ Page bridge (LiveKit RPC, the visitor's page answers only calls from the agent):
 - worker → page  ``curevie.open_id_camera`` {name}   opens the ID photo step on the screen
 - worker → page  ``curevie.show_order``     {reference, track_url}
 - page → worker  ``curevie.id_photo_done``  {token}  the ID upload token from POST /verification/id-document
+
+Two toolsets, picked by the brain's ``mode`` (backend brain.js):
+- ``voice``: the order tools (update_order … send_order): the assistant builds and sends the order itself.
+- ``page``:  the page tools (open_page, read_page, choose_service, fill_form, press_button, point_at): the assistant
+  works the booking form on the visitor's screen and the visitor taps send. They go through one RPC:
+  worker → page  ``curevie.page``        {op: read|open|pick|fill|press|point, …} → {ok, …, screen}
+  page → worker  ``curevie.page_event``  {type: code_sent|code_error|phone_verified|id_accepted|id_failed|
+                                          order_sent|order_error, …}  what happened on the screen
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, AsyncIterable, AsyncIterator
 
-from livekit.agents import Agent, RunContext, StopResponse, function_tool, llm
+from livekit.agents import Agent, ModelSettings, RunContext, StopResponse, function_tool, llm
 
 from . import confirm_gate
 from .backend import Backend, BackendError
-from .speech import is_emergency
+from .speech import DIGIT_WORDS, is_emergency, local_mobile, spoken_mobile
 
 log = logging.getLogger("curevie.voice")
 
@@ -43,6 +52,19 @@ class DialogueState:
         self.summary_id, self.summary_heard, self.summary_heard_turn = None, False, -1
 
 
+# The tools of each mode (see the module docstring). Tools in neither list are never given to the model.
+SHARED_TOOLS = ("get_booking_rules", "search_services", "ask_curevie", "find_area")
+MODE_TOOLS = {
+    "voice": SHARED_TOOLS + ("update_order", "get_order", "request_phone_code", "check_phone_code",
+                             "request_id_photo", "order_summary", "send_order"),
+    "page": SHARED_TOOLS + ("open_page", "read_page", "choose_service", "fill_form", "press_button", "point_at"),
+}
+# What a button press on the screen is waited for (the page reports the outcome as an event).
+PRESS_OUTCOMES = {"send_code": ("code_sent", "code_error"), "confirm_code": ("phone_verified", "code_error")}
+SCREEN_DOWN = {"ok": False, "status": "SCREEN_UNAVAILABLE",
+               "guidance": "The screen did not answer. Tell them to do this step by hand, and keep helping with words."}
+
+
 def _for_model(result: dict[str, Any]) -> str:
     """The tool result the model sees: never the page-only part."""
     return json.dumps({k: v for k, v in result.items() if k != "page"}, ensure_ascii=False)
@@ -52,6 +74,42 @@ def _one_of(value: str | None, allowed: tuple[str, ...]) -> str | None:
     """The value in upper case when it is one of the allowed words, else None (the field is left out)."""
     word = (value or "").strip().upper()
     return word if word in allowed else None
+
+
+# A line said before a lookup («خليني أتأكد…») is this short; a real answer runs past it and is spoken as it comes.
+FILLER_MAX_CHARS = 80
+
+
+async def _without_filler(chunks: AsyncIterable[Any]) -> AsyncIterator[Any]:
+    """The model's reply without the words it says just before a tool call.
+
+    Those words play first and the real answer starts only after them (about two seconds later than it could), and
+    they tend to describe the lookup, not help the caller. The first FILLER_MAX_CHARS of text are held back: a tool
+    call arriving meanwhile drops them; more text, or the end of the reply, releases them.
+    """
+    held: list[Any] = []
+    held_chars = 0
+    open_ = False  # past the held part: everything goes straight through
+    async for chunk in chunks:
+        delta = getattr(chunk, "delta", None)
+        if open_ or delta is None:
+            yield chunk
+        elif delta.tool_calls:
+            held.clear()
+            open_ = True
+            yield chunk
+        elif delta.content:
+            held.append(chunk)
+            held_chars += len(delta.content)
+            if held_chars > FILLER_MAX_CHARS:
+                open_ = True
+                for kept in held:
+                    yield kept
+                held.clear()
+        else:
+            yield chunk
+    for kept in held:
+        yield kept
 
 
 class CurevieAgent(Agent):
@@ -74,6 +132,11 @@ class CurevieAgent(Agent):
             log.warning("tool %s failed: %s", name, err.code or err.status)
             return {"ok": False, "status": "UNAVAILABLE",
                     "guidance": "This step is not working right now. Apologise and offer to finish on the screen."}
+
+    # ---------------------------------------------------------------- model
+
+    def llm_node(self, chat_ctx: llm.ChatContext, tools: list[llm.Tool], model_settings: ModelSettings) -> Any:
+        return _without_filler(Agent.default.llm_node(self, chat_ctx, tools, model_settings))
 
     # ---------------------------------------------------------------- turn hooks
 
@@ -250,12 +313,205 @@ class CurevieAgent(Agent):
         return _for_model(result)
 
 
+    # ---------------------------------------------------------------- page tools (mode "page")
+
+    @function_tool
+    async def open_page(self, context: RunContext, page: str) -> str:
+        """Show a page of the Curevie site on the caller's screen.
+
+        Args:
+            page: one of: home (it lists all the kinds of care), doctor_visits, nursing, physical_therapy, occupational_therapy, imaging,
+                lab_tests, care_programs, about, contact, track_order, login, register, booking_form
+        """
+        context.disallow_interruptions()
+        return _for_model(await self.page.ask("open", page=page.strip().lower()) or SCREEN_DOWN)
+
+    @function_tool
+    async def read_page(self) -> str:
+        """What is on the caller's screen now: the page, and for the booking form its step, each field's value and
+        error, and the buttons. Use it before explaining the screen, or when you are told they changed something."""
+        return _for_model(await self.page.ask("read") or SCREEN_DOWN)
+
+    @function_tool
+    async def choose_service(self, context: RunContext, ref: str) -> str:
+        """Open the booking form on the caller's screen with this visit picked. Call it once they agreed to it.
+
+        Args:
+            ref: a ref from search_services (S1, P2)
+        """
+        context.disallow_interruptions()
+        found = await self._tool("resolve_ref", {"ref": ref})
+        entry = (found.get("page") or {}).get("entry")
+        if not found.get("ok") or not entry:
+            return _for_model(found if not found.get("ok") else
+                              {"ok": False, "status": "NOT_A_SERVICE", "guidance": "Use a ref from search_services."})
+        screen = await self.page.ask("pick", entry=entry)
+        return _for_model({**screen, "picked": found["data"]} if screen else SCREEN_DOWN)
+
+    @function_tool
+    async def fill_form(
+        self,
+        context: RunContext,
+        name: str | None = None,
+        phone: str | None = None,
+        gender: str | None = None,
+        age_group: str | None = None,
+        area_ref: str | None = None,
+        address: str | None = None,
+        visit_time: str | None = None,
+        notes: str | None = None,
+        phone_code: str | None = None,
+    ) -> str:
+        """Type into the booking form on the caller's screen. Send only the fields they just told you. The answer
+        says what each field shows now, any error, and the screen.
+
+        Args:
+            name: their full name
+            phone: their Jordanian mobile as digits, e.g. 0791234567
+            gender: who the visit is for: MALE or FEMALE
+            age_group: who the visit is for: ADULT or CHILD
+            area_ref: a ref from find_area (A1)
+            address: street, building and landmark in their words
+            visit_time: the time they want, Amman time, as 2026-12-20T10:30. Leave out if they do not mind
+            notes: anything the team should know
+            phone_code: the 6 digits they received
+        """
+        context.disallow_interruptions()
+        fields: dict[str, Any] = {}
+        problems: dict[str, str] = {}
+        said: dict[str, str] = {}
+        if name and name.strip():
+            fields["name"] = name.strip()[:100]
+        if phone and phone.strip():
+            local = local_mobile(phone)
+            if local:
+                fields["phone"] = local
+                said["phone"] = spoken_mobile(local)
+            else:
+                problems["phone"] = "Not a Jordanian mobile number (07…, ten digits). Ask them to say it again."
+        if _one_of(gender, ("MALE", "FEMALE")):
+            fields["gender"] = _one_of(gender, ("MALE", "FEMALE"))
+        if _one_of(age_group, ("ADULT", "CHILD")):
+            fields["age_group"] = _one_of(age_group, ("ADULT", "CHILD"))
+        if area_ref and area_ref.strip():
+            found = await self._tool("resolve_ref", {"ref": area_ref.strip()})
+            area = (found.get("page") or {}).get("area")
+            if found.get("ok") and area:
+                fields["area"] = area
+            else:
+                problems["area_ref"] = found.get("guidance") or "Use a ref from find_area."
+        if address and address.strip():
+            fields["address"] = address.strip()[:500]
+        if visit_time and visit_time.strip():
+            fields["visit_time"] = visit_time.strip()[:16]
+        if notes and notes.strip():
+            fields["notes"] = notes.strip()[:1000]
+        if phone_code:
+            digits = "".join(ch for ch in phone_code if ch.isdigit())
+            if len(digits) == 6:
+                fields["phone_code"] = digits
+            else:
+                problems["phone_code"] = "The code is exactly 6 digits. Ask them to read it again."
+        if not fields:
+            return _for_model({"ok": False, "status": "NOTHING_TO_FILL", "problems": problems,
+                               "guidance": "Nothing was typed. Fix the problems, or pass the fields they told you."})
+        screen = await self.page.ask("fill", fields=fields)
+        if not screen:
+            return _for_model(SCREEN_DOWN)
+        return _for_model({**screen, **({"problems": problems} if problems else {}),
+                           **({"spoken": said} if said else {})})
+
+    @function_tool
+    async def press_button(self, context: RunContext, button: str) -> str:
+        """Press one of the booking form's buttons on the caller's screen. You cannot press send: they tap it.
+
+        Args:
+            button: next, back, change_visit, send_code (sends the 6-digit code to their mobile) or confirm_code
+        """
+        context.disallow_interruptions()
+        button = button.strip().lower()
+        if button == "send":
+            return _for_model({"ok": False, "status": "NOT_YOURS",
+                               "guidance": "Only the caller sends the order. Call point_at send and tell them to tap it."})
+        outcomes = PRESS_OUTCOMES.get(button)
+        waiter = self.page.expect(outcomes) if outcomes else None
+        screen = await self.page.ask("press", button=button)
+        if not screen:
+            self.page.forget(waiter)
+            return _for_model(SCREEN_DOWN)
+        if waiter and screen.get("ok"):
+            event = await self.page.outcome(waiter)
+            if event:
+                # The button's result on the screen (the code went out, the code was right or wrong).
+                screen = {**(await self.page.ask("read") or screen), "result": event}
+        else:
+            self.page.forget(waiter)
+        return _for_model(screen)
+
+    @function_tool
+    async def point_at(self, target: str) -> str:
+        """Make a field or a button glow on the caller's screen, so they see where to look or tap.
+
+        Args:
+            target: a field name from the screen (name, phone, area, …), or send, or id_photo
+        """
+        return _for_model(await self.page.ask("point", target=target.strip().lower()) or SCREEN_DOWN)
+
+
+def spoken_digits(value: Any) -> str:
+    """An order number as separate spoken digits, the way a phone number is read."""
+    return " ".join(DIGIT_WORDS[int(ch)] for ch in str(value) if ch.isdigit())
+
+
 class PageBridge:
     """RPC to and from the visitor's page. Calls go only to the visitor; their calls are accepted only from them."""
 
     def __init__(self, room: Any, state: DialogueState) -> None:
         self.room = room
         self.state = state
+        self._waiters: list[tuple[tuple[str, ...], asyncio.Future[dict[str, Any]]]] = []
+
+    async def ask(self, op: str, timeout: float = 8.0, **payload: Any) -> dict[str, Any] | None:
+        """One page tool call (``curevie.page``). None when the screen did not answer (closed, an old page, slow)."""
+        if not self.state.visitor_identity:
+            return None
+        try:
+            answer = await self.room.local_participant.perform_rpc(
+                destination_identity=self.state.visitor_identity, method="curevie.page",
+                payload=json.dumps({"op": op, **payload}, ensure_ascii=False), response_timeout=timeout)
+            result = json.loads(answer or "{}")
+            return result if isinstance(result, dict) else None
+        except Exception as err:
+            log.info("page tool %s failed: %s", op, err)
+            return None
+
+    def expect(self, types: tuple[str, ...]) -> tuple[tuple[str, ...], asyncio.Future[dict[str, Any]]]:
+        """Wait for one of these page events (the outcome of a button the agent pressed)."""
+        waiter = (types, asyncio.get_running_loop().create_future())
+        self._waiters.append(waiter)
+        return waiter
+
+    def forget(self, waiter: Any) -> None:
+        if waiter in self._waiters:
+            self._waiters.remove(waiter)
+
+    async def outcome(self, waiter: Any, timeout: float = 10.0) -> dict[str, Any] | None:
+        try:
+            return await asyncio.wait_for(waiter[1], timeout)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self.forget(waiter)
+
+    def deliver(self, event: dict[str, Any]) -> bool:
+        """A page event arrived. True when a tool was waiting for it (the tool reports it; nothing else is said)."""
+        for waiter in list(self._waiters):
+            types, future = waiter
+            if event.get("type") in types and not future.done():
+                future.set_result(event)
+                self._waiters.remove(waiter)
+                return True
+        return False
 
     async def call(self, method: str, payload: dict[str, Any], timeout: float = 8.0) -> bool:
         if not self.state.visitor_identity:

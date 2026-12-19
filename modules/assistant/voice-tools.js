@@ -185,6 +185,7 @@ const schemas = {
   search_services: Joi.object({ query: Joi.string().trim().min(1).max(120).required() }),
   ask_curevie: Joi.object({ question: Joi.string().trim().min(1).max(200).required() }),
   find_area: Joi.object({ query: Joi.string().trim().min(1).max(60).required() }),
+  resolve_ref: Joi.object({ ref: Joi.string().pattern(/^[SPA]\d{1,4}$/).required() }),
   update_order: Joi.object({
     add_items: Joi.array().items(Joi.string().pattern(/^[SP]\d{1,4}$/)).max(MAX_ITEMS_PER_CASE),
     remove_items: Joi.array().items(Joi.string().pattern(/^[SP]\d{1,4}$/)).max(MAX_ITEMS_PER_CASE),
@@ -280,6 +281,26 @@ const handlers = {
       ...ok({ areas: added.out.map(({ ref, row }) => ({ ref, name: language === 'en' ? row.name_en : row.name_ar })) }),
       draft: added.draft,
     };
+  },
+
+  // Page mode (brain.js): what a ref from search_services or find_area stands for, for the visitor's screen. The id
+  // goes only in `page` (the worker hands it to the booking form and never to the model).
+  async resolve_ref(session, draft, patient, { ref }) {
+    const language = session.language === 'en' ? 'en' : 'ar';
+    const target = (draft.refs || {})[ref];
+    if (!target) return fail('UNKNOWN_REF', 'Use only refs returned by search_services or find_area in this conversation.');
+    if (target.type === 'AREA') {
+      const name = await areaName(target.id, language);
+      if (!name) return fail('AREA_NOT_FOUND', 'This area is not served any more. Ask for a nearby area.');
+      return { ...ok({ kind: 'AREA', name }), page: { area: { id: target.id, name } } };
+    }
+    const row = (await knowledge.index()).byKey.get(`${target.type === 'SERVICE' ? 'S' : 'P'}:${target.id}`);
+    if (!row || (row.vip && !patient?.is_vip)) return fail('NOT_AVAILABLE', 'This is not available. Search again and offer another.');
+    const name = localizedName({ name_ar: row.name_ar, name_en: row.name_en }, language);
+    const entry = target.type === 'SERVICE'
+      ? { type: 'service', id: row.id, name, price: row.price, service_kind: row.kind, requires_fasting: Boolean(row.fasting) }
+      : { type: 'package', id: row.id, name, price: row.price, services_count: row.services_count || 0, is_lab: Boolean(row.is_lab) };
+    return { ...ok({ kind: row.kind, name, price: priceView(row.price) }), page: { entry } };
   },
 
   async update_order(session, draft, patient, args) {

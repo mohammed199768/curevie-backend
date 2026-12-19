@@ -142,3 +142,20 @@ test('the brain lists what Curevie offers before the persona when an overview is
   assert.match(out.prompt, /ask_curevie/);
   assert.doesNotMatch(brain.compose({ session: { id: 's', language: 'ar' }, config: catalog.DEFAULT_CONFIG, keys: {}, rules: {}, signedIn: false }).prompt, /## What Curevie offers/);
 });
+
+test('the brain has one set of booking steps per mode: by voice, or working the form on the screen', () => {
+  const base = { session: { id: 's1', language: 'ar', page: '/ar' }, config: catalog.DEFAULT_CONFIG, keys: {}, rules: { require_phone: true, require_id: true }, signedIn: false };
+  const voice = brain.compose(base);
+  const page = brain.compose({ ...base, mode: 'page' });
+  assert.equal(voice.mode, 'voice');
+  assert.equal(page.mode, 'page');
+  assert.match(voice.prompt, /update_order/);
+  assert.match(voice.prompt, /send_order/);
+  assert.doesNotMatch(voice.prompt, /choose_service|fill_form/);
+  assert.match(page.prompt, /## The screen/);
+  assert.match(page.prompt, /choose_service/);
+  assert.match(page.prompt, /You never send the order yourself/);
+  assert.doesNotMatch(page.prompt, /update_order|send_order|order_summary|request_phone_code/);
+  // Both know the date in Amman, for «بكرة الصبح».
+  for (const out of [voice, page]) assert.match(out.prompt, /Now in Amman: [A-Z][a-z]+day \d{4}-\d{2}-\d{2} \d{2}:\d{2}/);
+});

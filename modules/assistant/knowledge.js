@@ -79,7 +79,8 @@ const queryCache = new Map();
 
 const hash = (text) => crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
 
-function makeDoc({ key, type, id, kind, name, nameAr, nameEn, category, description, price, vip, fasting, extra }) {
+function makeDoc({ key, type, id, kind, name, nameAr, nameEn, category, description, price, vip, fasting, extra,
+  servicesCount, isLab }) {
   const fields = {
     name: arabic.words(`${nameAr || ''} ${nameEn || ''} ${name || ''}`),
     category: arabic.words(`${category || ''} ${KIND_WORDS[kind] || ''}`),
@@ -87,7 +88,7 @@ function makeDoc({ key, type, id, kind, name, nameAr, nameEn, category, descript
   };
   const text = [nameAr || name, nameEn, category, description, extra].filter(Boolean).join(' — ');
   return { key, type, id, kind, name_ar: nameAr || name, name_en: nameEn || name, category, description, price, vip,
-    fasting, fields, terms: new Set([...fields.name, ...fields.category, ...fields.body]), text, textHash: hash(text) };
+    fasting, services_count: servicesCount, is_lab: isLab, fields, terms: new Set([...fields.name, ...fields.category, ...fields.body]), text, textHash: hash(text) };
 }
 
 async function signature() {
@@ -109,7 +110,9 @@ async function loadDocs() {
        WHERE s.is_active = TRUE AND s.system_key IS NULL`),
     pool.query(`
       SELECT p.id, p.name, p.name_ar, p.name_en, p.description_ar, p.description_en, p.total_cost AS price,
-             p.is_vip_exclusive,
+             p.is_vip_exclusive, COUNT(s.id)::int AS services_count,
+             -- A lab package (all its services are lab tests): its price includes the home sample visit.
+             (COUNT(s.id) > 0 AND BOOL_AND(s.service_kind = 'LAB')) AS is_lab,
              string_agg(COALESCE(s.name_ar, s.name), '، ' ORDER BY ps.display_order) AS included
         FROM packages p
         LEFT JOIN package_services ps ON ps.package_id = p.id
@@ -125,7 +128,8 @@ async function loadDocs() {
     ...packages.rows.map((r) => makeDoc({ key: `P:${r.id}`, type: 'PACKAGE', id: r.id, kind: 'PACKAGE', name: r.name,
       nameAr: r.name_ar, nameEn: r.name_en, category: 'باقة فحوصات',
       description: [r.description_ar, r.description_en].filter(Boolean).join(' '),
-      extra: r.included ? `تشمل: ${r.included}` : '', price: Number(r.price), vip: r.is_vip_exclusive })),
+      extra: r.included ? `تشمل: ${r.included}` : '', price: Number(r.price), vip: r.is_vip_exclusive,
+      servicesCount: r.services_count, isLab: r.is_lab })),
     ...FACTS.map((f) => makeDoc({ key: `F:${f.key}`, type: 'FACT', id: f.key, kind: 'FACT', name: f.title,
       nameAr: f.title, description: f.text })),
   ];
