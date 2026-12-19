@@ -1623,6 +1623,146 @@ test('account from an order: one tap makes a phone account, phone-code sign-in, 
   }
 });
 
+test('admin voice assistant page: sealed keys tested before saving, readiness guards the switch, spend', { skip }, async () => {
+  // The providers are not called from tests: a stand-in answers instead of the real key test.
+  const keyTests = require('../modules/assistant/key-tests');
+  const realTest = keyTests.testKey;
+  const answers = {};
+  keyTests.testKey = async (provider, credentials) => {
+    const answer = answers[provider];
+    if (typeof answer === 'function') return answer(credentials);
+    return answer || { ok: true, models: {} };
+  };
+  try {
+    assert.equal((await api('GET', '/assistant/admin', { token: tokens.patient })).status, 403, 'admins only');
+    const first = await api('GET', '/assistant/admin', { token: tokens.admin });
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(first.body.data.config.enabled, false, 'off until the owner switches it on');
+    assert.equal(first.body.data.config.llm.primary.model, 'claude-haiku-5-5');
+    assert.equal(first.body.data.config.limits.daily_usd, 5);
+    assert.equal(first.body.data.keys.length, 6);
+    assert.ok(first.body.data.keys.every((key) => key.configured === false));
+    assert.equal(first.body.data.readiness.ready, false);
+    assert.equal(first.body.data.spend.today_usd, 0);
+    assert.ok(first.body.data.catalog.llm_models.some((m) => m.id === 'gpt-6-luna'));
+
+    const config = JSON.parse(JSON.stringify(first.body.data.config));
+    const notReady = await api('PUT', '/assistant/admin/config', { token: tokens.admin, body: { ...config, enabled: true } });
+    assert.equal(notReady.status, 400);
+    assert.equal(notReady.body.code, 'ASSISTANT_NOT_READY');
+    assert.ok(notReady.body.details.missing.some((m) => m.item === 'KEY_MISSING' && m.provider === 'LIVEKIT'));
+
+    // Invalid choices are refused.
+    const sameFallback = { ...config, llm: { primary: config.llm.primary, fallback: config.llm.primary } };
+    assert.equal((await api('PUT', '/assistant/admin/config', { token: tokens.admin, body: sameFallback })).status, 400);
+    const unknownModel = { ...config, llm: { primary: { provider: 'ANTHROPIC', model: 'gpt-6-luna' }, fallback: null } };
+    assert.equal((await api('PUT', '/assistant/admin/config', { token: tokens.admin, body: unknownModel })).status, 400);
+    const dailyOverMonthly = { ...config, limits: { ...config.limits, daily_usd: 200 } };
+    assert.equal((await api('PUT', '/assistant/admin/config', { token: tokens.admin, body: dailyOverMonthly })).status, 400);
+
+    // A key the provider refuses is not saved.
+    answers.ANTHROPIC = { ok: false, code: 'INVALID_KEY', detail: 'invalid x-api-key', models: {} };
+    const refused = await api('PUT', '/assistant/admin/keys/ANTHROPIC', { token: tokens.admin, body: { api_token: 'sk-ant-refused-1' } });
+    assert.equal(refused.status, 400);
+    assert.equal(refused.body.code, 'KEY_TEST_FAILED');
+    assert.equal(refused.body.details.reason, 'INVALID_KEY');
+    assert.equal((await pool.query('SELECT 1 FROM assistant_provider_keys')).rowCount, 0);
+
+    // An accepted key is stored sealed and never comes back.
+    const secret = 'sk-ant-api-very-secret-9876';
+    let seen;
+    answers.ANTHROPIC = (credentials) => { seen = credentials; return { ok: true, models: { 'claude-haiku-5-5': true, 'claude-sonnet-5-5': false } }; };
+    const saved = await api('PUT', '/assistant/admin/keys/ANTHROPIC', { token: tokens.admin, body: { api_token: secret } });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    assert.equal(seen.secret, secret, 'the key reaches the provider test unchanged');
+    assert.equal(saved.body.data.saved.hint, '9876');
+    assert.equal(saved.body.data.saved.status, 'OK');
+    assert.ok(!JSON.stringify(saved.body).includes(secret), 'the key is not in the response');
+    const row = (await pool.query("SELECT sealed_secret FROM assistant_provider_keys WHERE provider = 'ANTHROPIC'")).rows[0];
+    assert.match(row.sealed_secret, /^enc:v2:/);
+    assert.ok(!row.sealed_secret.includes(secret));
+    const service = require('../modules/assistant/assistant.service');
+    assert.deepEqual(await service.openKey('ANTHROPIC'), { secret }, 'the voice engine can open it');
+    assert.ok(!JSON.stringify((await api('GET', '/assistant/admin', { token: tokens.admin })).body).includes(secret));
+    assert.ok(!JSON.stringify((await api('GET', '/settings', { token: tokens.admin })).body).includes(secret), 'not among the general settings');
+
+    // LiveKit needs its URL and API key id as well.
+    const noUrl = await api('PUT', '/assistant/admin/keys/LIVEKIT', { token: tokens.admin, body: { api_token: 'lk-secret-123456' } });
+    assert.equal(noUrl.status, 400);
+    const badScheme = await api('PUT', '/assistant/admin/keys/LIVEKIT', {
+      token: tokens.admin, body: { api_token: 'lk-secret-123456', api_key: 'APIabc', url: 'http://x.livekit.cloud' },
+    });
+    assert.equal(badScheme.status, 400);
+    const livekit = await api('PUT', '/assistant/admin/keys/LIVEKIT', {
+      token: tokens.admin, body: { api_token: 'lk-secret-123456', api_key: 'APIabc', url: 'wss://curevie.livekit.cloud' },
+    });
+    assert.equal(livekit.status, 200, JSON.stringify(livekit.body));
+    assert.equal(livekit.body.data.saved.url, 'wss://curevie.livekit.cloud');
+    assert.equal(livekit.body.data.saved.api_key, 'APIabc');
+    assert.equal((await api('PUT', '/assistant/admin/keys/NOPE', { token: tokens.admin, body: { api_token: 'abcdefgh' } })).status, 400);
+
+    // With every key it needs, a voice and a budget, the assistant can be switched on.
+    answers.SONIOX = { ok: true, models: { 'stt-rt-v6': true } };
+    answers.OPENAI = { ok: true, models: { 'gpt-6-luna': true } };
+    answers.ELEVENLABS = { ok: true, models: { eleven_v4_turbo: true, eleven_flash_v2_5: true } };
+    for (const provider of ['SONIOX', 'OPENAI', 'ELEVENLABS']) {
+      const res = await api('PUT', `/assistant/admin/keys/${provider}`, { token: tokens.admin, body: { api_token: `${provider}-key-0001` } });
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+    }
+    const onConfig = { ...config, enabled: true, tts: { ...config.tts, voice_id: 'VoiceLina12345', voice_name: 'Lina' } };
+    const on = await api('PUT', '/assistant/admin/config', { token: tokens.admin, body: onConfig });
+    assert.equal(on.status, 200, JSON.stringify(on.body));
+    assert.equal(on.body.data.config.enabled, true);
+    assert.equal(on.body.data.readiness.ready, true);
+
+    // A key that stops working is shown as failed.
+    answers.OPENAI = { ok: false, code: 'INVALID_KEY', detail: 'revoked', models: {} };
+    const retest = await api('POST', '/assistant/admin/keys/OPENAI/test', { token: tokens.admin });
+    assert.equal(retest.status, 200);
+    assert.equal(retest.body.data.test.ok, false);
+    const openaiKey = retest.body.data.keys.find((key) => key.provider === 'OPENAI');
+    assert.equal(openaiKey.status, 'FAILED');
+    assert.match(openaiKey.last_error, /INVALID_KEY/);
+    assert.equal(openaiKey.models['gpt-6-luna'], true, 'the last known models stay when the test could not read them');
+    assert.equal(retest.body.data.readiness.ready, false);
+    assert.equal((await api('POST', '/assistant/admin/keys/GOOGLE/test', { token: tokens.admin })).status, 404);
+
+    // Removing a key it needs switches the assistant off.
+    const removed = await api('DELETE', '/assistant/admin/keys/LIVEKIT', { token: tokens.admin });
+    assert.equal(removed.status, 200);
+    assert.equal(removed.body.data.switched_off, true);
+    assert.equal(removed.body.data.config.enabled, false);
+    assert.equal((await api('DELETE', '/assistant/admin/keys/LIVEKIT', { token: tokens.admin })).status, 404);
+
+    // Sessions and spend (written by the voice engine later; here straight into the tables).
+    const empty = await api('GET', '/assistant/admin/sessions', { token: tokens.admin });
+    assert.equal(empty.status, 200);
+    assert.deepEqual(empty.body.data, []);
+    const session = await pool.query(
+      `INSERT INTO assistant_sessions (patient_id, page, status, providers, cost_usd, duration_seconds, ended_at)
+       VALUES ($1, '/ar/services', 'ENDED', '{"llm": "claude-haiku-5-5"}', 0.0125, 140, NOW()) RETURNING id`,
+      [ids.patient]
+    );
+    await pool.query(
+      `INSERT INTO assistant_usage (session_id, provider, kind, model, quantity, unit, cost_usd) VALUES
+         ($1, 'ANTHROPIC', 'LLM', 'claude-haiku-5-5', 12000, 'INPUT_TOKENS', 0.0012),
+         ($1, 'ELEVENLABS', 'TTS', 'eleven_v4_turbo', 280, 'CHARACTERS', 0.0112)`,
+      [session.rows[0].id]
+    );
+    const sessions = await api('GET', '/assistant/admin/sessions?limit=5', { token: tokens.admin });
+    assert.equal(sessions.body.data.length, 1);
+    assert.equal(sessions.body.data[0].patient_name, 'Patient One');
+    assert.equal(sessions.body.data[0].cost_usd, 0.0125);
+    assert.equal(sessions.body.pagination.total, 1);
+    const spend = (await api('GET', '/assistant/admin', { token: tokens.admin })).body.data.spend;
+    assert.equal(spend.today_usd, 0.0124);
+    assert.equal(spend.month_usd, 0.0124);
+    assert.equal(spend.daily_cap_usd, 5);
+  } finally {
+    keyTests.testKey = realTest;
+  }
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);

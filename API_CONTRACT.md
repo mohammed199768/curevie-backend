@@ -494,6 +494,40 @@ All routes: admin only, under `/whatsapp`.
 
 ---
 
+## 6e. Voice assistant settings (admin) (2026-12-19, R-013 phase 1b)
+
+All routes are admin-only, under `/api/v1/assistant`. Provider keys are write-only: no response ever carries a key,
+only `hint` (last 4 characters). Key fields are named `api_token` so the request sanitizer keeps them byte-exact.
+
+- `GET /assistant/admin` -> `{ data: Overview }`
+  `Overview = { config, keys: Key[6], readiness: { ready, missing: Missing[] }, spend, catalog }`.
+  - `config` (app_settings `assistant.config`, merged over defaults): `enabled` (kill switch),
+    `stt { mode: soniox|elevenlabs|soniox+elevenlabs, soniox_model, elevenlabs_model }`,
+    `llm { primary: {provider: ANTHROPIC|OPENAI|GOOGLE, model}, fallback: {...} | null }`,
+    `tts { model, fallback_model|null, voice_id, voice_name, speed 0.7-1.2, stability 0-1 }`,
+    `persona { name, tone: warm|simple|formal, greeting, instructions }`,
+    `limits { daily_usd, monthly_usd, max_minutes_per_session, max_concurrent, sessions_per_ip_per_hour }`.
+  - `Key = { provider: SONIOX|ELEVENLABS|ANTHROPIC|OPENAI|GOOGLE|LIVEKIT, configured, hint?, status?: UNTESTED|OK|FAILED,
+    models?: {model_id: boolean}, last_tested_at?, last_error? ("REASON: short text"), url?, api_key? (LIVEKIT), updated_at? }`.
+  - `Missing = { item: KEY_MISSING|KEY_NOT_TESTED|KEY_FAILED|MODEL_UNAVAILABLE|VOICE_MISSING|BUDGET_ZERO, provider?, model? }`.
+  - `spend = { today_usd, month_usd, active_sessions, daily_cap_usd, monthly_cap_usd }` (days and months in Asia/Amman).
+  - `catalog = { providers, llm_providers, llm_models, stt_models, tts_models: {provider,id,label}[], stt_modes, tones }`.
+- `PUT /assistant/admin/config` body = the whole `config` -> `{ data: Overview }`. Fallback must differ from primary,
+  `daily_usd <= monthly_usd`, `voice_id` matches `^[A-Za-z0-9]{10,40}$` or is empty.
+  `enabled: true` while not ready -> 400 `ASSISTANT_NOT_READY`, `details.missing: Missing[]`.
+- `PUT /assistant/admin/keys/:provider` body `{ api_token, api_key?, url? }` (LIVEKIT needs `api_key` and a `wss://`/`https://`
+  `url`). The key is tested with the provider first; refused -> 400 `KEY_TEST_FAILED`,
+  `details: { reason: INVALID_KEY|UNREACHABLE|PROVIDER_ERROR|MODEL_MISSING, detail, models }`, nothing saved.
+  OK -> `{ data: Overview & { saved: Key, voice: {id, found, name?} | null } }` (ElevenLabs reports the chosen voice).
+- `POST /assistant/admin/keys/:provider/test` -> `{ data: Overview & { test: { ok, reason|null, voice|null } } }`.
+  No key -> 404 `KEY_NOT_FOUND`; a key the server can no longer decrypt -> `reason: KEY_UNREADABLE`.
+- `DELETE /assistant/admin/keys/:provider` -> `{ data: Overview & { switched_off: boolean } }`; the assistant is switched
+  off when the current settings needed that provider. No key -> 404 `KEY_NOT_FOUND`.
+- `GET /assistant/admin/sessions?page&limit` -> `{ data: Session[], pagination }`,
+  `Session = { id, status: ACTIVE|ENDED|FAILED, end_reason, page, providers, started_at, ended_at, duration_seconds,
+  cost_usd, patient_id, patient_name, case_id, case_reference }`. Rows are written by the voice engine (phase 1c).
+- Audit: `ASSISTANT_CONFIG_UPDATED`, `ASSISTANT_KEY_SAVED`, `ASSISTANT_KEY_TESTED`, `ASSISTANT_KEY_REMOVED` (never a key).
+
 ## 7. Real-time (socket.io)
 
 Connect to the API origin (`https://api.curevie.net`, path `/socket.io`) with `auth: { token: <access token> }`.
