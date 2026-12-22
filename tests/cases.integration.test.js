@@ -1899,9 +1899,18 @@ test('voice engine: consented session, one worker claim, tools build a real orde
     assert.equal((await worker(`/${id}/tools/get_order`, { args: {} })).status, 409, 'no tools after the end');
 
     // A signed-in patient's session belongs to the account.
-    const mine = await api('POST', '/assistant/sessions', { token: tokens.patient, body: { consent: true }, headers: origin });
+    const mine = await api('POST', '/assistant/sessions', { token: tokens.patient, body: { consent: true, page_tools: 2 }, headers: origin });
     assert.equal(mine.status, 201, JSON.stringify(mine.body));
     assert.equal((await pool.query('SELECT patient_id FROM assistant_sessions WHERE id = $1', [mine.body.data.session_id])).rows[0].patient_id, ids.patient);
+    // With version 2 of the page tools the signed-in order page is wired too: the patient's form is filled on screen.
+    const mineBrain = (await worker(`/${mine.body.data.session_id}/claim`)).body.data;
+    assert.equal(mineBrain.mode, 'page');
+    assert.match(mineBrain.prompt, /order form on their own order page \("order"\)/);
+    // Version 1 wired only the guest popup: a signed-in patient on such a page keeps ordering by voice.
+    await pool.query('UPDATE assistant_sessions SET page_tools = 1, claimed_at = NULL WHERE id = $1', [mine.body.data.session_id]);
+    const oldPage = (await worker(`/${mine.body.data.session_id}/claim`)).body.data;
+    assert.equal(oldPage.mode, 'voice');
+    assert.match(oldPage.prompt, /Never request a phone code or an ID photo for them/);
     assert.equal(brain.mode, 'voice', 'a page without the page tools gets the order taken by voice');
 
     // A guest on a page that understands the page tools: the assistant works the form on their screen. No order

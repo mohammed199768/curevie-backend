@@ -169,9 +169,9 @@ async function claimSession(sessionId) {
     rules: await voiceTools.rules(),
     signedIn: Boolean(session.patient_id),
     offer: await knowledge.overview().catch(() => null),
-    // Guests on a page that understands the page tools get the form filled on their screen; signed-in patients
-    // keep ordering by voice (their saved details are used, and their order page is not wired to the tools yet).
-    mode: session.page_tools >= 1 && !session.patient_id ? 'page' : 'voice',
+    // A page that understands the page tools gets the form filled on the screen: version 1 wired only the guest
+    // booking popup, version 2 also the signed-in order page. Anything else has the order taken by voice.
+    mode: session.page_tools >= 2 || (session.page_tools === 1 && !session.patient_id) ? 'page' : 'voice',
   });
 }
 

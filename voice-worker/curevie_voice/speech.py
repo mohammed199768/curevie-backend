@@ -38,6 +38,49 @@ def local_mobile(written: str) -> str | None:
     return f"0{nsn}" if re.fullmatch(r"7[789]\d{7}", nsn) else None
 
 
+# A note the worker adds after the caller's words, for the model only (never spoken, shown or saved).
+NOTE_OPEN, NOTE_CLOSE = "\u27e6", "\u27e7"
+_NOTE = re.compile(rf"\s*{NOTE_OPEN}[^{NOTE_CLOSE}]*{NOTE_CLOSE}")
+_ANY_DIGIT = re.compile(r"[0-9\u0660-\u0669\u06f0-\u06f9]")
+
+
+def without_notes(text: str) -> str:
+    return _NOTE.sub("", text)
+
+
+class DigitCollector:
+    """Puts together digits a caller says in groups, in one turn or over a few («077», «966 71 68»).
+
+    Speech-to-text writes a spoken number as groups, and the model then miscounts them and asks again and again.
+    The count is done here instead: each turn's digits are joined to the ones before, and the model gets a note
+    with the result: a complete Jordanian mobile number, or the digits so far and how many they are.
+    """
+
+    def __init__(self) -> None:
+        self.so_far = ""
+
+    def note(self, text: str) -> str | None:
+        found = "".join(_ANY_DIGIT.findall(text)).translate(_DIGIT_MAP)
+        if not found:
+            self.so_far = ""
+            return None
+        for candidate in (found, self.so_far + found):
+            local = local_mobile(candidate)
+            if local:
+                self.so_far = ""
+                return (f"{NOTE_OPEN}The digits they said, put together: {local}. This is a complete Jordanian mobile "
+                        f"number. Use it as it is; do not ask them to repeat it.{NOTE_CLOSE}")
+        joined = self.so_far + found
+        # Too long to be one number: these digits start a new one.
+        self.so_far = found if len(joined) > 12 else joined
+        count = len(self.so_far)
+        if count == 6:
+            return f"{NOTE_OPEN}The digits they said, put together: {self.so_far} (6 digits, the length of a phone code).{NOTE_CLOSE}"
+        return (f"{NOTE_OPEN}The digits they said so far, put together: {self.so_far} ({count} digits). A mobile number "
+                f"has 10 (07…). If they are giving their number, ask only for the digits that are left, not from the "
+                f"start.{NOTE_CLOSE}")
+
+
 def spoken_mobile(local: str) -> str:
     groups = (local[:3], local[3:6], local[6:])
     return "، ".join(" ".join(DIGIT_WORDS[int(d)] for d in g) for g in groups)

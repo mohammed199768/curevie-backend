@@ -31,7 +31,7 @@ from livekit.agents import Agent, ModelSettings, RunContext, StopResponse, funct
 
 from . import confirm_gate
 from .backend import Backend, BackendError
-from .speech import DIGIT_WORDS, is_emergency, local_mobile, spoken_mobile
+from .speech import DIGIT_WORDS, DigitCollector, is_emergency, local_mobile, spoken_mobile
 
 log = logging.getLogger("curevie.voice")
 
@@ -121,6 +121,7 @@ class CurevieAgent(Agent):
         self.page = page  # PageBridge
         self.texts = brain["texts"]
         self.lang = brain.get("language", "ar")
+        self.digits = DigitCollector()
 
     def text(self, key: str) -> str:
         return self.texts.get(f"{key}_{self.lang}") or self.texts.get(f"{key}_ar", "")
@@ -149,6 +150,10 @@ class CurevieAgent(Agent):
             # The fixed line, spoken by the worker, never left to the model.
             self.session.say(self.text("emergency"), allow_interruptions=False)
             raise StopResponse()
+        # Digits said in groups are counted here, not by the model (speech.DigitCollector).
+        note = self.digits.note(text)
+        if note:
+            new_message.content.append(note)
 
     # ---------------------------------------------------------------- tools
 
@@ -255,7 +260,14 @@ class CurevieAgent(Agent):
         """Open the ID photo step on the person's screen. You cannot see the photo. Tell them to tap the button on
         the screen; you will be told when it arrives."""
         order = await self._tool("get_order")
-        name = (order.get("data") or {}).get("order", {}).get("name") or ""
+        details = (order.get("data") or {}).get("order", {})
+        if "account_verification" in (details.get("missing") or []):
+            # A signed-in patient: the ID belongs on their account, and this call's photo step is the guest one.
+            return _for_model({"ok": False, "status": "ACCOUNT_NOT_VERIFIED",
+                               "guidance": "They are signed in and their account is not verified yet. Nothing opens on "
+                                           "the screen for this. Tell them to add their ID photo once on their profile "
+                                           "page, then order again; the team can also help on WhatsApp."})
+        name = details.get("name") or ""
         if not name:
             return _for_model({"ok": False, "status": "NAME_MISSING",
                                "guidance": "Ask for their full name first: the ID is checked against it."})
@@ -321,7 +333,8 @@ class CurevieAgent(Agent):
 
         Args:
             page: one of: home (it lists all the kinds of care), doctor_visits, nursing, physical_therapy, occupational_therapy, imaging,
-                lab_tests, care_programs, about, contact, track_order, login, register, booking_form
+                lab_tests, care_programs, about, contact, track_order, login, register, booking_form; and for a
+                signed-in patient: my_orders, my_reports, my_profile
         """
         context.disallow_interruptions()
         return _for_model(await self.page.ask("open", page=page.strip().lower()) or SCREEN_DOWN)

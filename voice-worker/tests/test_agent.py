@@ -283,3 +283,14 @@ def test_order_numbers_are_spoken_digit_by_digit():
     from curevie_voice.agent import spoken_digits
     assert spoken_digits("CV-1042") == "واحد صفر أربعة اتنين"
 
+
+
+def test_a_phone_number_said_in_groups_reaches_the_model_put_together():
+    agent, *_ = make()
+    message = llm.ChatMessage(role="user", content=["077 966 71 68."])
+    asyncio.run(agent.on_user_turn_completed(llm.ChatContext.empty(), message))
+    assert agent.state.last_user_text == "077 966 71 68.", "the yes check and the transcript see only their words"
+    assert len(message.content) == 2 and "0779667168" in message.content[1]
+    plain = llm.ChatMessage(role="user", content=["بدي ممرض"])
+    asyncio.run(agent.on_user_turn_completed(llm.ChatContext.empty(), plain))
+    assert plain.content == ["بدي ممرض"]

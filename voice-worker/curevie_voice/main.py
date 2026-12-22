@@ -22,7 +22,7 @@ from livekit.plugins.turn_detector.multilingual import MultilingualModel
 from .agent import MODE_TOOLS, CurevieAgent, DialogueState, PageBridge, spoken_digits
 from .backend import Backend, BackendError, BrainError
 from .providers import build_llm, build_stt, build_tts
-from .speech import speak_phones
+from .speech import speak_phones, without_notes
 from .usage import UsageMeter
 
 AGENT_NAME = "curevie-voice"
@@ -96,7 +96,7 @@ async def entrypoint(ctx: JobContext) -> None:
         item = ev.item
         role = getattr(item, "role", None)
         if role in ("user", "assistant") and getattr(item, "text_content", None):
-            transcript.append({"role": role, "text": item.text_content[:4000],
+            transcript.append({"role": role, "text": without_notes(item.text_content).strip()[:4000],
                                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
             # Where a turn's time went (seconds), for tuning the reply delay: never what was said.
             timings = {k: round(v, 2) for k, v in (getattr(item, "metrics", None) or {}).items()

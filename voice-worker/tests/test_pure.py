@@ -106,3 +106,32 @@ def test_usage_items():
         ("INPUT_TOKENS", 200), ("CACHED_TOKENS", 800), ("OUTPUT_TOKENS", 50), ("SECONDS", 12.5), ("CHARACTERS", 120)}
     assert all(i["model"] for i in items)
     assert meter.take() == []
+
+
+def test_digits_said_in_groups_are_put_together_for_the_model():
+    from curevie_voice.speech import NOTE_OPEN, DigitCollector, without_notes
+
+    # What speech-to-text wrote in a real call, three times, while the model kept asking to repeat it.
+    digits = DigitCollector()
+    note = digits.note("077 966 71 68.")
+    assert "0779667168" in note and "complete Jordanian mobile" in note
+    # Any written form, Arabic-Indic digits too.
+    assert "0791234567" in DigitCollector().note("رقمي +962 79 123 4567")
+    assert "0791234567" in DigitCollector().note("٠٧٩ ١٢٣ ٤٥٦٧")
+
+    # In pieces over turns: the model is told what it has and to ask only for the rest.
+    digits = DigitCollector()
+    first = digits.note("صفر سبعة سبعة يعني 077")
+    assert "077 (3 digits)" in first and "only for the digits that are left" in first
+    assert "0779667168" in digits.note("966 71 68")
+    assert digits.so_far == "", "a finished number starts a new count"
+
+    # Words without digits end a number in progress; six digits are named as a code's length.
+    digits.note("079")
+    assert digits.note("لحظة شوي") is None and digits.so_far == ""
+    assert "123456 (6 digits, the length of a phone code)" in digits.note("الرمز 12 34 56")
+    # A landline is never called a mobile.
+    assert "complete" not in DigitCollector().note("06 412 3456")
+
+    said = "077 966 71 68."
+    assert note.startswith(NOTE_OPEN) and without_notes(f"{said}\n{note}") == said
