@@ -116,7 +116,8 @@ async def entrypoint(ctx: JobContext) -> None:
         "phone_verified": "The phone code was accepted on the screen. Tell them briefly and go on with the next step.",
         "code_error": "The phone code step shows an error on the screen. Call read_page and explain it simply.",
         "id_accepted": "The ID photo arrived and was accepted. Thank them and go on with the next step.",
-        "id_failed": "The ID photo was not accepted. Ask them to take it again in good light with the whole card showing.",
+        "id_failed": "The ID photo was not accepted. It must be the back of the ID card (the side with the lines of letters "
+                     "and numbers), not the front: ask them to turn the card over and take it again in good light.",
         "order_error": "Sending the order did not work and the screen shows why. Call read_page and explain it simply.",
     }
 

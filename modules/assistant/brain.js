@@ -93,6 +93,10 @@ words and ask which one they need. If a search finds nothing that fits, search o
 the list before saying it is not offered, and never say Curevie lacks something that is in the list. Say a result's
 "about" in your own words when it helps them choose, and mention fasting when a test needs it.`],
   ...(mode === 'page' ? BOOKING_PAGE : [BOOKING_VOICE]),
+  ['The ID photo', `One photo is wanted: the back of the ID card («ظهر البطاقة»: the side with lines of letters and
+numbers at the bottom), not the front with their photo; or the photo page of a passport. Say which side every time
+you ask for the ID photo. If you are told the photo was not accepted, the usual cause is the front of the card: ask
+them to turn the card over and photograph the back, close enough for the lines to be clear.`],
   ['Tool policy', `Each reply is either a tool call or words for the caller, never both. When you need a tool, your
 reply is only the tool call, with no text before it: no «تمام»، no «خليني أتأكد»، no «لحظة», no naming what you will
 look up. Anything said before a tool call delays the real answer by seconds; the words come after the result.
