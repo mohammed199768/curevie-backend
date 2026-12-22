@@ -122,16 +122,23 @@ def test_digits_said_in_groups_are_put_together_for_the_model():
     # In pieces over turns: the model is told what it has and to ask only for the rest.
     digits = DigitCollector()
     first = digits.note("صفر سبعة سبعة يعني 077")
-    assert "077 (3 digits)" in first and "only for the digits that are left" in first
+    assert "077 (3 digits)" in first and "only for the 7 digits that are left" in first
     assert "0779667168" in digits.note("966 71 68")
     assert digits.so_far == "", "a finished number starts a new count"
 
     # Words without digits end a number in progress; six digits are named as a code's length.
     digits.note("079")
     assert digits.note("لحظة شوي") is None and digits.so_far == ""
-    assert "123456 (6 digits, the length of a phone code)" in digits.note("الرمز 12 34 56")
-    # A landline is never called a mobile.
-    assert "complete" not in DigitCollector().note("06 412 3456")
+    # Six digits can be the phone code or the first part of a number: the note says both, never "start over".
+    six = digits.note("077 966")
+    assert "077966 (6 digits)" in six and "this is it" in six and "only for the 4 digits that are left" in six
+    assert "0779667168" in digits.note("71 68")
+    assert "not a valid Jordanian mobile number" in DigitCollector().note("071 234 5678")
+    # Said without the leading zero, it is still their number.
+    assert "0779667168" in DigitCollector().note("77 966 71 68")
+    # A landline is never called a mobile, complete or in progress.
+    landline = DigitCollector().note("06 412 3456")
+    assert "not the start of a Jordanian mobile number" in landline and "complete" not in landline
 
     said = "077 966 71 68."
     assert note.startswith(NOTE_OPEN) and without_notes(f"{said}\n{note}") == said

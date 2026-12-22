@@ -65,20 +65,36 @@ class DigitCollector:
             self.so_far = ""
             return None
         for candidate in (found, self.so_far + found):
-            local = local_mobile(candidate)
+            # People also say it without the leading zero: «سبعة سبعة تسعة…».
+            local = local_mobile(candidate) or (f"0{candidate}" if re.fullmatch(r"7[789]\d{7}", candidate) else None)
             if local:
                 self.so_far = ""
                 return (f"{NOTE_OPEN}The digits they said, put together: {local}. This is a complete Jordanian mobile "
                         f"number. Use it as it is; do not ask them to repeat it.{NOTE_CLOSE}")
         joined = self.so_far + found
         # Too long to be one number: these digits start a new one.
-        self.so_far = found if len(joined) > 12 else joined
+        self.so_far = found if len(joined) > 14 else joined
         count = len(self.so_far)
-        if count == 6:
-            return f"{NOTE_OPEN}The digits they said, put together: {self.so_far} (6 digits, the length of a phone code).{NOTE_CLOSE}"
-        return (f"{NOTE_OPEN}The digits they said so far, put together: {self.so_far} ({count} digits). A mobile number "
-                f"has 10 (07…). If they are giving their number, ask only for the digits that are left, not from the "
-                f"start.{NOTE_CLOSE}")
+        said = f"{NOTE_OPEN}The digits they said so far, put together: {self.so_far} ({count} digits). "
+        said += "If you asked for the 6-digit phone code, this is it. " if count == 6 else ""
+        length = next((size for shape, size in _MOBILE_SHAPES if shape.fullmatch(self.so_far)), None)
+        if length is None:
+            return said + (f"They are not the start of a Jordanian mobile number (07…): if they are giving their "
+                           f"number, ask them to say it again from zero seven.{NOTE_CLOSE}")
+        if count >= length:
+            return said + (f"This is not a valid Jordanian mobile number (07, then 7, 8 or 9): ask them to say it once "
+                           f"more, slowly.{NOTE_CLOSE}")
+        return said + (f"If they are giving their mobile number, it is not complete: ask only for the "
+                       f"{length - count} digits that are left, not from the start.{NOTE_CLOSE}")
+
+
+# How a Jordanian mobile number can begin, and how many digits that form has when complete.
+_MOBILE_SHAPES = (
+    (re.compile(r"00(9(6(2(7\d*)?)?)?)?"), 14),
+    (re.compile(r"9(6(2(7\d*)?)?)?"), 12),
+    (re.compile(r"0(7\d*)?"), 10),
+    (re.compile(r"7\d*"), 9),
+)
 
 
 def spoken_mobile(local: str) -> str:
