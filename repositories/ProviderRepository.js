@@ -138,6 +138,31 @@ class ProviderRepository extends BaseRepository {
     );
   }
 
+  /** Stamps the moment a provider's app was connected (hiring sync). Leaves updated_at alone: the profile did not change. */
+  async touchLastSeen(id, db = null) {
+    await this._query('UPDATE service_providers SET last_seen_at = NOW() WHERE id = $1 AND deleted_at IS NULL', [id], db);
+  }
+
+  /** Enabled providers who are connected now (`connectedIds`) or were connected within the last `graceSeconds`. */
+  async listOnline(connectedIds, graceSeconds, db = null) {
+    const result = await this._query(
+      `SELECT sp.id, sp.full_name, sp.phone, sp.type, sp.is_available, sp.last_seen_at,
+              COALESCE((
+                SELECT json_agg(json_build_object('slug', a.slug, 'name_ar', a.name_ar, 'name_en', a.name_en)
+                                ORDER BY a.sort_order)
+                FROM provider_areas pa JOIN areas a ON a.id = pa.area_id
+                WHERE pa.provider_id = sp.id
+              ), '[]'::json) AS areas
+       FROM service_providers sp
+       WHERE sp.deleted_at IS NULL AND sp.is_active = TRUE
+         AND (sp.id = ANY($1::uuid[]) OR sp.last_seen_at >= NOW() - make_interval(secs => $2::double precision))
+       ORDER BY sp.full_name, sp.id`,
+      [connectedIds, graceSeconds],
+      db
+    );
+    return result.rows;
+  }
+
   async getAvatarInfo(id, db = null) {
     return this._queryOne('SELECT id, avatar_url FROM service_providers WHERE id = $1 AND deleted_at IS NULL', [id], db);
   }

@@ -36,6 +36,26 @@ function disconnectUser(userId) {
   return true;
 }
 
+/** Ids of the accounts of one role that have a live socket right now (on every backend instance). */
+async function connectedUserIds(role) {
+  if (!io || !role) return [];
+  const sockets = await io.in(getRoleRoom(role)).fetchSockets();
+  const ids = new Set();
+  sockets.forEach((socket) => socket.rooms.forEach((room) => {
+    if (room.startsWith('user:')) ids.add(room.slice('user:'.length));
+  }));
+  return [...ids];
+}
+
+/** Remembers when a provider's app was last connected (read by the hiring sync). Never delays or breaks the socket. */
+function stampProviderSeen(user) {
+  if (user.role !== 'PROVIDER') return;
+  const pool = require('../config/db');
+  const ProviderRepository = require('../repositories/ProviderRepository');
+  new ProviderRepository(pool).touchLastSeen(user.id)
+    .catch((err) => logger.warn('Provider last-seen update failed', { message: err.message }));
+}
+
 function emitToChatRoom(roomId, event, payload = {}) {
   if (!io || !roomId) return false;
   io.to(`room:${roomId}`).emit(event, payload);
@@ -109,6 +129,10 @@ function initSocketServer(httpServer) {
     const { user } = socket;
     socket.join(getUserRoom(user.id));
     socket.join(getRoleRoom(user.role));
+
+    // Last seen: on arrival, and again when the socket goes away.
+    stampProviderSeen(user);
+    socket.on('disconnect', () => stampProviderSeen(user));
 
     // Access tokens are short lived; drop the socket when the token expires so the
     // client reconnects with a fresh token (and revoked users lose live updates).
@@ -200,6 +224,7 @@ module.exports = {
   emitToRole,
   emitToChatRoom,
   disconnectUser,
+  connectedUserIds,
   broadcastChatUnread,
   getUserRoom,
 };

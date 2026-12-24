@@ -1944,6 +1944,87 @@ test('voice engine: consented session, one worker claim, tools build a real orde
   }
 });
 
+test('hiring sync: the online-providers feed needs its own key and lists providers with a live socket', { skip }, async () => {
+  const saved = process.env.HIRING_SYNC_TOKEN;
+  const key = 'hiring-sync-test-key-'.padEnd(40, 'k');
+  const feed = (token) => api('GET', '/integrations/hiring/online-providers', { token });
+  const until = async (check, what) => {
+    for (let i = 0; i < 100; i += 1) {
+      const value = await check();
+      if (value) return value;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+    throw new Error(`timeout waiting for ${what}`);
+  };
+  const doctorId = ids['doc.area@test.io'];
+  try {
+    delete process.env.HIRING_SYNC_TOKEN;
+    assert.equal((await feed(key)).status, 401, 'refused while the server has no key');
+    process.env.HIRING_SYNC_TOKEN = 'short';
+    assert.equal((await feed('short')).status, 401, 'a key shorter than 32 characters is never accepted');
+
+    process.env.HIRING_SYNC_TOKEN = key;
+    assert.equal((await feed()).status, 401);
+    assert.equal((await feed(`${key}x`)).status, 401);
+    const withAdminToken = await feed(tokens.admin);
+    assert.equal(withAdminToken.status, 401, 'an admin token is not the key');
+    assert.equal(withAdminToken.body.code, 'NO_TOKEN');
+    assert.equal((await api('POST', '/integrations/hiring/online-providers', { token: key })).status, 404, 'read only');
+
+    await pool.query('UPDATE service_providers SET last_seen_at = NULL');
+    await pool.query("UPDATE service_providers SET phone = '0790000111' WHERE id = $1", [doctorId]);
+    const nobody = await feed(key);
+    assert.equal(nobody.status, 200, JSON.stringify(nobody.body));
+    assert.deepEqual(nobody.body.data, []);
+    assert.equal(nobody.body.grace_seconds, 120);
+    assert.equal(nobody.headers.get('cache-control'), 'no-store');
+
+    // The app is open: a live socket.
+    const doctor = socketClient((await login('doc.area@test.io', 'Passw0rd!', 'PROVIDER')).token);
+    await doctor.next('connect');
+    const live = await feed(key);
+    assert.equal(live.body.data.length, 1, JSON.stringify(live.body));
+    const row = live.body.data[0];
+    assert.deepEqual(Object.keys(row).sort(), ['areas', 'connected', 'full_name', 'id', 'is_available', 'last_seen_at', 'phone', 'type']);
+    assert.equal(row.id, doctorId);
+    assert.equal(row.full_name, 'Dr Area');
+    assert.equal(row.phone, '0790000111');
+    assert.equal(row.type, 'DOCTOR');
+    assert.equal(typeof row.is_available, 'boolean');
+    assert.equal(row.connected, true);
+    assert.equal(row.last_seen_at, live.body.generated_at, 'a connected provider was seen just now');
+    assert.deepEqual(row.areas, [{ slug: 'abdoun', name_ar: 'عبدون', name_en: 'Abdoun' }]);
+    await until(async () => (await pool.query('SELECT last_seen_at FROM service_providers WHERE id = $1', [doctorId])).rows[0].last_seen_at,
+      'the last-seen stamp on connect');
+    const stamped = await pool.query('SELECT updated_at, last_seen_at FROM service_providers WHERE id = $1', [doctorId]);
+
+    // The app is closed: still listed for the grace window, no longer connected, with the stored time.
+    doctor.close();
+    const gone = await until(async () => {
+      const answer = await feed(key);
+      return answer.body.data.length === 1 && answer.body.data[0].connected === false ? answer.body.data[0] : null;
+    }, 'the socket to close');
+    await until(async () => (await pool.query('SELECT last_seen_at > $2 AS later FROM service_providers WHERE id = $1',
+      [doctorId, stamped.rows[0].last_seen_at])).rows[0].later, 'the last-seen stamp on disconnect');
+    assert.ok(!Number.isNaN(Date.parse(gone.last_seen_at)));
+    const after = await pool.query('SELECT updated_at FROM service_providers WHERE id = $1', [doctorId]);
+    assert.equal(after.rows[0].updated_at.getTime(), stamped.rows[0].updated_at.getTime(), 'last seen does not touch updated_at');
+
+    // Past the grace window: not online any more.
+    await pool.query("UPDATE service_providers SET last_seen_at = NOW() - INTERVAL '10 minutes' WHERE id = $1", [doctorId]);
+    assert.deepEqual((await feed(key)).body.data, []);
+
+    // A disabled account is never listed, however recently it was seen.
+    await pool.query('UPDATE service_providers SET last_seen_at = NOW(), is_active = FALSE WHERE id = $1', [doctorId]);
+    assert.deepEqual((await feed(key)).body.data, []);
+    await pool.query('UPDATE service_providers SET is_active = TRUE WHERE id = $1', [doctorId]);
+    assert.equal((await feed(key)).body.data.length, 1);
+  } finally {
+    await pool.query('UPDATE service_providers SET is_active = TRUE, phone = NULL, last_seen_at = NULL WHERE id = $1', [doctorId]);
+    if (saved === undefined) delete process.env.HIRING_SYNC_TOKEN; else process.env.HIRING_SYNC_TOKEN = saved;
+  }
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);

@@ -259,6 +259,14 @@ Providers:
 Provider object: `{ id, full_name, email, phone, type, is_active, is_available, avatar_url, gender, serves_children, serves_adults, areas: [{ id, slug, name_ar, name_en }], open_jobs, average_rating, total_ratings, created_at }`.
 `is_active` = account enabled by admin (login); `is_available` = provider is online and accepting jobs.
 
+Hiring system feed (R-016), read only, not for the frontends:
+- `GET /integrations/hiring/online-providers` with `Authorization: Bearer <HIRING_SYNC_TOKEN>` (its own fixed key of at
+  least 32 characters; unset, short or wrong = 401 `NO_TOKEN`; an admin token is not accepted)
+  → `{ data: [{ id, full_name, phone, type, is_available, connected, last_seen_at, areas: [{ slug, name_ar, name_en }] }], generated_at, grace_seconds }`.
+  Lists enabled providers whose app has a live socket now (`connected: true`, `last_seen_at` = now) or had one within
+  `grace_seconds` (120; the socket is reopened each time the access token expires). `last_seen_at` is stamped on
+  `service_providers` when a provider's socket connects and when it disconnects. `Cache-Control: no-store`.
+
 ---
 
 ## 6. Notifications & reports
