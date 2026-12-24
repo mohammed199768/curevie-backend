@@ -2025,6 +2025,104 @@ test('hiring sync: the online-providers feed needs its own key and lists provide
   }
 });
 
+test('provider import tool: a plan writes nothing, apply creates accounts with random passwords, a second run changes nothing', { skip }, async () => {
+  const { spawnSync } = require('node:child_process');
+  const path = require('node:path');
+  const { importProviders, generatePassword } = require('../config/tools/import_providers');
+  for (let i = 0; i < 50; i += 1) assert.match(generatePassword(), /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)[A-HJ-NP-Za-km-z2-9]{12}$/);
+
+  const nurse = { full_name: 'ممرضة تجربة', email: 'Nurse.Import@Test.io', phone: '0787000001', type: 'NURSE', gender: 'FEMALE', area_slugs: ['yajouz', 'abdoun'] };
+  const doctor = { full_name: 'Imported Doctor', email: 'doc.import@test.io', type: 'DOCTOR', gender: 'MALE', area_slugs: [] };
+  const list = {
+    areas: [{ slug: 'yajouz', name_ar: 'ياجوز', name_en: 'Yajouz', sort_order: 40 }, { slug: 'abdoun', name_ar: 'اسم ثاني', name_en: 'Renamed' }],
+    providers: [nurse, doctor,
+      { full_name: 'Already a provider', email: 'doc.area@test.io', type: 'NURSE', area_slugs: ['abdoun'] },
+      { full_name: 'Already an admin', email: 'admin@test.io', type: 'NURSE', area_slugs: [] }],
+  };
+  const count = async () => (await pool.query(
+    'SELECT (SELECT COUNT(*)::int FROM service_providers) AS providers, (SELECT COUNT(*)::int FROM areas) AS areas, (SELECT COUNT(*)::int FROM provider_areas) AS links'
+  )).rows[0];
+  const before = await count();
+
+  try {
+    // Anything wrong with the list stops the run before a single row is written.
+    await assert.rejects(importProviders({ providers: [doctor, { ...nurse, area_slugs: ['nowhere'] }] }, { apply: true }), /unknown area\(s\) nowhere/);
+    await assert.rejects(importProviders({ providers: [doctor, { ...nurse, type: 'PARAMEDIC' }] }, { apply: true }), /"type" must be one of/);
+    await assert.rejects(importProviders({ providers: [doctor, { ...doctor }] }, { apply: true }), /twice/);
+    await assert.rejects(importProviders({ providers: [{ ...doctor, password: 'Chosen123' }] }, { apply: true }), /passwords are generated here/);
+    await assert.rejects(importProviders({ providers: [doctor], areas: [{ slug: 'Bad Slug', name_ar: 'خطأ', name_en: 'Bad' }] }, { apply: true }), /areas\[0\]/);
+    await assert.rejects(importProviders({ people: [] }, { apply: true }), /"providers" array/);
+    assert.deepEqual(await count(), before);
+
+    // The plan: what would happen, and nothing written.
+    const plan = await importProviders(list);
+    assert.equal(plan.applied, false);
+    assert.deepEqual(plan.areas, [{ slug: 'yajouz', action: 'add' }, { slug: 'abdoun', action: 'exists' }]);
+    assert.deepEqual(plan.providers.map((p) => [p.email, p.action]), [
+      ['nurse.import@test.io', 'create'], ['doc.import@test.io', 'create'], ['doc.area@test.io', 'skip'], ['admin@test.io', 'skip'],
+    ]);
+    assert.ok(plan.providers.every((p) => !('password' in p)));
+    assert.deepEqual(await count(), before, 'a plan writes nothing');
+
+    // Apply: two accounts, one new area, the two existing emails untouched.
+    const done = await importProviders(list, { apply: true });
+    assert.equal(done.applied, true);
+    assert.deepEqual(done.providers.map((p) => p.action), ['create', 'create', 'skip', 'skip']);
+    assert.deepEqual(await count(), { providers: before.providers + 2, areas: before.areas + 1, links: before.links + 2 });
+    const created = done.providers[0];
+    assert.match(created.password, /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{12}$/);
+    assert.notEqual(created.password, done.providers[1].password);
+    assert.ok(!('password' in done.providers[2]));
+
+    const stored = (await pool.query('SELECT password, gender, phone, type, is_active FROM service_providers WHERE id = $1', [created.id])).rows[0];
+    assert.match(stored.password, /^\$2[aby]\$12\$/, 'only the bcrypt hash is stored');
+    assert.deepEqual({ ...stored, password: undefined }, { password: undefined, gender: 'FEMALE', phone: '0787000001', type: 'NURSE', is_active: true });
+    const session = await login('nurse.import@test.io', created.password, 'PROVIDER');
+    const me = await api('GET', '/providers/me', { token: session.token });
+    assert.equal(me.status, 200, JSON.stringify(me.body));
+    assert.equal(me.body.full_name, 'ممرضة تجربة');
+    assert.deepEqual(me.body.areas.map((area) => area.slug), ['abdoun', 'yajouz']);
+    const areas = (await pool.query("SELECT slug, name_ar, name_en, city, sort_order, is_active FROM areas WHERE slug IN ('abdoun', 'yajouz') ORDER BY slug")).rows;
+    assert.deepEqual(areas, [
+      { slug: 'abdoun', name_ar: 'عبدون', name_en: 'Abdoun', city: 'Amman', sort_order: 1, is_active: true },
+      { slug: 'yajouz', name_ar: 'ياجوز', name_en: 'Yajouz', city: 'Amman', sort_order: 40, is_active: true },
+    ]);
+    const untouched = (await pool.query("SELECT full_name, type FROM service_providers WHERE email = 'doc.area@test.io'")).rows[0];
+    assert.deepEqual(untouched, { full_name: 'Dr Area', type: 'DOCTOR' });
+
+    // A second run finds everything in place: no new rows, no new passwords, the first password still works.
+    const again = await importProviders(list, { apply: true });
+    assert.ok(again.providers.every((p) => p.action === 'skip' && !('password' in p)));
+    assert.deepEqual(again.areas.map((area) => area.action), ['exists', 'exists']);
+    assert.deepEqual(await count(), { providers: before.providers + 2, areas: before.areas + 1, links: before.links + 2 });
+    assert.equal((await api('POST', '/auth/login', { body: { email: 'nurse.import@test.io', password: created.password, role: 'PROVIDER' } })).status, 200);
+
+    // The command itself: the list on standard input, the plan by default, the passwords printed once with --apply.
+    const tool = path.join(__dirname, '..', 'config', 'tools', 'import_providers.js');
+    const third = { providers: [{ full_name: 'From the command', email: 'cli.import@test.io', type: 'LAB_TECH', area_slugs: ['yajouz'] }] };
+    const run = (args, input) => spawnSync(process.execPath, [tool, ...args], { input, encoding: 'utf8', env: process.env, timeout: 60000 });
+    const planned = run([], JSON.stringify(third));
+    assert.equal(planned.status, 0, planned.stderr);
+    assert.match(planned.stdout, /PLAN ONLY: nothing was written/);
+    assert.match(planned.stdout, /create {2}cli\.import@test\.io {2}\[LAB_TECH\] From the command {2}areas: yajouz/);
+    assert.ok(!/password/i.test(planned.stdout));
+    assert.equal((await count()).providers, before.providers + 2);
+    const refused = run(['--apply'], '{ not json');
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /Refused: .*not valid JSON\nNothing was written\./);
+    const applied = run(['--apply'], `\uFEFF${JSON.stringify(third)}`);
+    assert.equal(applied.status, 0, applied.stderr);
+    const line = /CREATED cli\.import@test\.io {2}password: (\S{12}) {2}\[LAB_TECH\] From the command/.exec(applied.stdout);
+    assert.ok(line, applied.stdout);
+    assert.match(applied.stdout, /created: 1, skipped: 0/);
+    assert.equal((await api('POST', '/auth/login', { body: { email: 'cli.import@test.io', password: line[1], role: 'PROVIDER' } })).status, 200);
+  } finally {
+    await pool.query("DELETE FROM refresh_tokens WHERE user_id IN (SELECT id FROM service_providers WHERE email LIKE '%.import@test.io')");
+    await pool.query("DELETE FROM service_providers WHERE email LIKE '%.import@test.io'");
+    await pool.query("DELETE FROM areas WHERE slug = 'yajouz'");
+  }
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);
