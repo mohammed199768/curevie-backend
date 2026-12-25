@@ -30,9 +30,16 @@ const orderFields = {
   // Who the care is for; used to rank providers. Optional in the API so older clients keep working.
   recipient_gender: Joi.string().valid(...RECIPIENT_GENDERS).allow(null),
   recipient_age_group: Joi.string().valid(...RECIPIENT_AGE_GROUPS).allow(null),
+  // The point the patient shared (device location or a pin on a map). Optional; both coordinates or neither.
+  lat: Joi.number().min(-90).max(90).allow(null),
+  lng: Joi.number().min(-180).max(180).allow(null),
 };
 
-const createCaseSchema = Joi.object(orderFields);
+const pointTogether = (value, helpers) => ((value.lat === null || value.lat === undefined) !== (value.lng === null || value.lng === undefined)
+  ? helpers.message('lat and lng must be sent together')
+  : value);
+
+const createCaseSchema = Joi.object(orderFields).custom(pointTogether);
 
 // A provider adds services to an order they work on (prices come from the server).
 const addServicesSchema = Joi.object({
@@ -79,7 +86,7 @@ const createGuestCaseSchema = Joi.object({
   // From POST /verification/id-document and /verification/phone/confirm (setting "verification").
   id_document_token: uuid,
   phone_verification_token: Joi.string().max(2000),
-});
+}).custom(pointTogether);
 
 const listCasesQuerySchema = Joi.object({
   page: Joi.number().integer().min(1).default(1),

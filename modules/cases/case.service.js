@@ -455,6 +455,8 @@ async function createCase(user, input) {
       tracking_token_hash: trackingToken ? hashToken(trackingToken) : null,
       recipient_gender: input.recipient_gender || null,
       recipient_age_group: input.recipient_age_group || null,
+      location_lat: input.lat ?? null,
+      location_lng: input.lng ?? null,
     }, client);
     if (isGuest) {
       // Guests verify on every order: the ID uploaded just before, and the phone code.

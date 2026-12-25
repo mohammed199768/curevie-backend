@@ -5,7 +5,7 @@ const CASE_DETAIL_SELECT = `
   SELECT
     c.id, c.reference_number, c.recipient_gender, c.recipient_age_group, c.is_insurance,
     c.patient_id, c.guest_name, c.guest_phone, c.guest_address,
-    c.area_id, c.address, c.scheduled_for, c.lead_provider_id, c.status, c.notes,
+    c.area_id, c.address, c.location_lat, c.location_lng, c.scheduled_for, c.lead_provider_id, c.status, c.notes,
     c.cancelled_at, c.cancelled_by, c.cancelled_by_role, c.cancel_reason,
     c.closed_at, c.closed_by, c.admin_close_notes, c.created_at, c.updated_at,
     (c.patient_id IS NULL) AS is_guest,
@@ -104,8 +104,9 @@ class CaseRepository extends BaseRepository {
     return this._queryOne(
       `INSERT INTO cases
         (patient_id, guest_name, guest_phone, guest_address, area_id, address,
-         scheduled_for, notes, tracking_token_hash, recipient_gender, recipient_age_group, is_insurance)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+         scheduled_for, notes, tracking_token_hash, recipient_gender, recipient_age_group, is_insurance,
+         location_lat, location_lng)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        RETURNING id, reference_number, status, created_at`,
       [
         data.patient_id || null,
@@ -120,6 +121,8 @@ class CaseRepository extends BaseRepository {
         data.recipient_gender || null,
         data.recipient_age_group || null,
         Boolean(data.is_insurance),
+        data.location_lat ?? null,
+        data.location_lng ?? null,
       ],
       client
     );
@@ -458,6 +461,8 @@ class CaseRepository extends BaseRepository {
               COALESCE(p.full_name, c.guest_name) AS patient_name,
               COALESCE(p.phone, c.guest_phone) AS patient_phone,
               COALESCE(NULLIF(c.address, ''), NULLIF(c.guest_address, ''), NULLIF(p.address, '')) AS address,
+              CASE WHEN c.location_lat IS NULL OR c.location_lng IS NULL THEN NULL
+                   ELSE json_build_object('lat', c.location_lat, 'lng', c.location_lng) END AS location,
               CASE WHEN a.id IS NULL THEN NULL
                    ELSE json_build_object('slug', a.slug, 'name_ar', a.name_ar, 'name_en', a.name_en) END AS area,
               CASE WHEN lp.id IS NULL THEN NULL

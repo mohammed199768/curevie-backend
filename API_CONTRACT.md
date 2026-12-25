@@ -123,6 +123,8 @@ Case (`case.status`) is derived automatically from its items:
 {
   "area_id": "uuid",                       // required, from GET /areas
   "address": "street, building, floor",    // required for guests; patients default to profile address
+  "lat": 31.95, "lng": 35.91,              // optional: the point the visitor shared (both or neither); stored as
+                                           // location_lat / location_lng and returned with the case
   "scheduled_for": "2026-11-01T09:00:00+03:00",  // optional, future
   "notes": "optional",
   "items": [ { "type": "SERVICE", "id": "uuid", "notes": "optional" } ],   // 1..10, unique type+id
@@ -270,8 +272,8 @@ Hiring system feed (R-016), read only, not for the frontends:
   least 32 characters; unset, short or wrong = 401 `NO_TOKEN`; an admin token is not accepted)
   → `{ data: [{ id, full_name, phone, type, is_available, online, connected, last_seen_at, areas: [{ slug, name_ar, name_en }], current_area: { slug, name_ar, name_en } | null, location: { lat, lng, at } | null, place_at }], generated_at, grace_seconds }`.
   With `include=offline` every enabled provider is listed (`online: false` for the rest), so the last place of someone who left is still known.
-- `GET /integrations/hiring/cases[?days=14]` (same key; `days` 1-90) → `{ data: [{ id, reference_number, status, created_at, updated_at, scheduled_for, closed_at, cancelled_at, is_guest, patient_name, patient_phone, address, area: { slug, name_ar, name_en } | null, lead_provider: { id, full_name } | null, services: [{ id, name, status, provider: { id, full_name, phone } | null }] }], generated_at, days, limit }`:
-  every case that is not `CLOSED`/`CANCELLED`, plus those changed in the last `days`, newest first, at most 2000. Patient contact details are included on the owner's request. A case has no coordinates.
+- `GET /integrations/hiring/cases[?days=14]` (same key; `days` 1-90) → `{ data: [{ id, reference_number, status, created_at, updated_at, scheduled_for, closed_at, cancelled_at, is_guest, patient_name, patient_phone, address, location: { lat, lng } | null, area: { slug, name_ar, name_en } | null, lead_provider: { id, full_name } | null, services: [{ id, name, status, provider: { id, full_name, phone } | null }] }], generated_at, days, limit }`:
+  every case that is not `CLOSED`/`CANCELLED`, plus those changed in the last `days`, newest first, at most 2000. Patient contact details are included on the owner's request. `location` is the point the patient shared when ordering (R-019), null when he shared none.
   Lists enabled providers whose app has a live socket now (`connected: true`, `last_seen_at` = now) or had one within
   `grace_seconds` (120; the socket is reopened each time the access token expires). `last_seen_at` is stamped on
   `service_providers` when a provider's socket connects and when it disconnects. `Cache-Control: no-store`.

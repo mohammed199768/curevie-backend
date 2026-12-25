@@ -2140,7 +2140,8 @@ test('a provider sets where he is working, edits his own coverage areas, and the
     const row = all.body.data.find((item) => item.services.some((line) => line.provider));
     assert.ok(row, 'a case with an assigned line');
     assert.deepEqual(Object.keys(row).sort(), ['address', 'area', 'cancelled_at', 'closed_at', 'created_at', 'id', 'is_guest', 'lead_provider',
-      'patient_name', 'patient_phone', 'reference_number', 'scheduled_for', 'services', 'status', 'updated_at']);
+      'location', 'patient_name', 'patient_phone', 'reference_number', 'scheduled_for', 'services', 'status', 'updated_at']);
+    assert.equal(row.location, null, 'an order placed without a point has none');
     const db = (await pool.query(
       `SELECT c.status, c.reference_number, COALESCE(p.full_name, c.guest_name) AS name, COALESCE(p.phone, c.guest_phone) AS phone, a.slug,
               (SELECT COUNT(*)::int FROM case_services cs WHERE cs.case_id = c.id) AS lines
@@ -2155,6 +2156,26 @@ test('a provider sets where he is working, edits his own coverage areas, and the
     assert.deepEqual(Object.keys(line).sort(), ['id', 'name', 'provider', 'status']);
     assert.deepEqual(Object.keys(line.provider).sort(), ['full_name', 'id', 'phone']);
     assert.ok(all.body.data.some((item) => item.address), 'addresses are carried');
+    // The point a patient shares when ordering (R-019): optional, both coordinates or neither, carried to the feed.
+    const order = (extra) => api('POST', '/cases', {
+      token: tokens.patient, body: { area_id: ids.area, items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }], ...extra },
+    });
+    assert.equal((await order({ lat: 31.9501 })).status, 400, 'half a point is refused');
+    assert.equal((await order({ lat: 31.9501, lng: 200 })).status, 400);
+    const pinned = await order({ lat: 31.9501, lng: 35.8899 });
+    assert.equal(pinned.status, 201, JSON.stringify(pinned.body));
+    const pinnedId = pinned.body.data.case.id;
+    const stored = (await pool.query('SELECT location_lat, location_lng FROM cases WHERE id = $1', [pinnedId])).rows[0];
+    assert.deepEqual(stored, { location_lat: 31.9501, location_lng: 35.8899 });
+    const seenByPatient = await api('GET', `/cases/${pinnedId}`, { token: tokens.patient });
+    assert.equal(seenByPatient.status, 200);
+    assert.match(JSON.stringify(seenByPatient.body), /"location_lat":31\.9501/);
+    const plain = await order({ lat: null, lng: null });
+    assert.equal(plain.status, 201, JSON.stringify(plain.body));
+    const fed = (await cases()).body.data;
+    assert.deepEqual(fed.find((item) => item.id === pinnedId).location, { lat: 31.9501, lng: 35.8899 });
+    assert.equal(fed.find((item) => item.id === plain.body.data.case.id).location, null);
+
     // Old closed cases fall out of the window; open ones never do.
     await pool.query("UPDATE cases SET updated_at = NOW() - INTERVAL '30 days' WHERE status IN ('CLOSED', 'CANCELLED')");
     const recent = await cases('?days=7');
