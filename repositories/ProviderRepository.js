@@ -5,6 +5,9 @@ const PROVIDER_COLUMNS = `
   sp.id, sp.full_name, sp.email, sp.phone, sp.type, sp.is_active, sp.is_available, sp.avatar_url,
   sp.gender, sp.serves_children, sp.serves_adults,
   sp.created_at, sp.updated_at,
+  sp.current_lat, sp.current_lng, sp.current_place_at,
+  (SELECT json_build_object('id', ca.id, 'slug', ca.slug, 'name_ar', ca.name_ar, 'name_en', ca.name_en)
+   FROM areas ca WHERE ca.id = sp.current_area_id) AS current_area,
   COALESCE((
     SELECT json_agg(json_build_object('id', a.id, 'slug', a.slug, 'name_ar', a.name_ar, 'name_en', a.name_en)
                     ORDER BY a.sort_order)
@@ -117,6 +120,49 @@ class ProviderRepository extends BaseRepository {
     return row.count;
   }
 
+  /** How many of these areas exist and are switched on (a provider can only pick active areas for himself). */
+  async countActiveAreas(areaIds, db = null) {
+    if (!areaIds.length) return 0;
+    const row = await this._queryOne(
+      'SELECT COUNT(*)::int AS count FROM areas WHERE id = ANY($1::uuid[]) AND is_active = TRUE',
+      [areaIds],
+      db
+    );
+    return row.count;
+  }
+
+  async coversArea(providerId, areaId, db = null) {
+    const row = await this._queryOne(
+      'SELECT 1 AS found FROM provider_areas WHERE provider_id = $1 AND area_id = $2',
+      [providerId, areaId],
+      db
+    );
+    return Boolean(row);
+  }
+
+  /** Where the provider is working now. Leaves updated_at alone: the profile did not change. */
+  async setCurrentPlace(providerId, { areaId, lat = null, lng = null }, db = null) {
+    await this._query(
+      `UPDATE service_providers
+       SET current_area_id = $2, current_lat = $3, current_lng = $4, current_place_at = NOW()
+       WHERE id = $1 AND deleted_at IS NULL`,
+      [providerId, areaId, lat, lng],
+      db
+    );
+  }
+
+  /** Forgets the current place when its area is no longer one of the provider's coverage areas. */
+  async clearPlaceOutsideCoverage(providerId, db = null) {
+    await this._query(
+      `UPDATE service_providers sp
+       SET current_area_id = NULL, current_lat = NULL, current_lng = NULL, current_place_at = NOW()
+       WHERE sp.id = $1 AND sp.current_area_id IS NOT NULL
+         AND NOT EXISTS (SELECT 1 FROM provider_areas pa WHERE pa.provider_id = sp.id AND pa.area_id = sp.current_area_id)`,
+      [providerId],
+      db
+    );
+  }
+
   async countOpenJobs(providerId, db = null) {
     const row = await this._queryOne(
       'SELECT COUNT(*)::int AS count FROM case_services WHERE provider_id = $1 AND status::text = ANY($2::text[])',
@@ -143,10 +189,17 @@ class ProviderRepository extends BaseRepository {
     await this._query('UPDATE service_providers SET last_seen_at = NOW() WHERE id = $1 AND deleted_at IS NULL', [id], db);
   }
 
-  /** Enabled providers who are connected now (`connectedIds`) or were connected within the last `graceSeconds`. */
-  async listOnline(connectedIds, graceSeconds, db = null) {
+  /**
+   * Enabled providers for the hiring feed, each with `online`: connected now (`connectedIds`) or within the last
+   * `graceSeconds`. Without `includeOffline` only the online ones are returned.
+   */
+  async listOnline(connectedIds, graceSeconds, { includeOffline = false } = {}, db = null) {
     const result = await this._query(
       `SELECT sp.id, sp.full_name, sp.phone, sp.type, sp.is_available, sp.last_seen_at,
+              sp.current_lat, sp.current_lng, sp.current_place_at,
+              (sp.id = ANY($1::uuid[]) OR COALESCE(sp.last_seen_at >= NOW() - make_interval(secs => $2::double precision), FALSE)) AS online,
+              (SELECT json_build_object('slug', ca.slug, 'name_ar', ca.name_ar, 'name_en', ca.name_en)
+               FROM areas ca WHERE ca.id = sp.current_area_id) AS current_area,
               COALESCE((
                 SELECT json_agg(json_build_object('slug', a.slug, 'name_ar', a.name_ar, 'name_en', a.name_en)
                                 ORDER BY a.sort_order)
@@ -155,9 +208,9 @@ class ProviderRepository extends BaseRepository {
               ), '[]'::json) AS areas
        FROM service_providers sp
        WHERE sp.deleted_at IS NULL AND sp.is_active = TRUE
-         AND (sp.id = ANY($1::uuid[]) OR sp.last_seen_at >= NOW() - make_interval(secs => $2::double precision))
+         AND ($3::boolean OR sp.id = ANY($1::uuid[]) OR sp.last_seen_at >= NOW() - make_interval(secs => $2::double precision))
        ORDER BY sp.full_name, sp.id`,
-      [connectedIds, graceSeconds],
+      [connectedIds, graceSeconds, includeOffline],
       db
     );
     return result.rows;

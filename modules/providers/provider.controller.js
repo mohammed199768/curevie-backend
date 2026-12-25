@@ -39,6 +39,12 @@ async function assertAreasExist(areaIds) {
   }
 }
 
+async function assertCoversArea(providerId, areaId) {
+  if (!(await providerRepo.coversArea(providerId, areaId))) {
+    throw new AppError('This area is not one of your coverage areas', 400, 'AREA_NOT_COVERED');
+  }
+}
+
 async function loadProvider(id) {
   const provider = await providerRepo.getById(id);
   if (!provider) throw new AppError('Provider not found', 404, 'PROVIDER_NOT_FOUND');
@@ -93,7 +99,10 @@ async function updateProvider(req, res) {
 
   await providerRepo.withTransaction(async (client) => {
     if (Object.keys(fields).length) await providerRepo.updateProvider(req.params.id, fields, client);
-    if (areaIds) await providerRepo.replaceAreas(req.params.id, areaIds, client);
+    if (areaIds) {
+      await providerRepo.replaceAreas(req.params.id, areaIds, client);
+      await providerRepo.clearPlaceOutsideCoverage(req.params.id, client);
+    }
   });
 
   // Disabling an account ends its sessions immediately.
@@ -104,7 +113,35 @@ async function updateProvider(req, res) {
 }
 
 async function setAvailability(req, res) {
-  await providerRepo.updateProvider(req.user.id, { is_available: req.body.is_available });
+  const { is_available: isAvailable, area_id: areaId, lat, lng } = req.body;
+  if (areaId) await assertCoversArea(req.user.id, areaId);
+  await providerRepo.updateProvider(req.user.id, { is_available: isAvailable });
+  // Going online with a place sets it in the same step; going offline keeps the last one.
+  if (areaId) await providerRepo.setCurrentPlace(req.user.id, { areaId, lat, lng });
+  return res.json(present(await loadProvider(req.user.id)));
+}
+
+/** The provider says where he is working now: one of his coverage areas and, optionally, his point on the map. */
+async function setPlace(req, res) {
+  const { area_id: areaId, lat, lng } = req.body;
+  await assertCoversArea(req.user.id, areaId);
+  await providerRepo.setCurrentPlace(req.user.id, { areaId, lat, lng });
+  return res.json(present(await loadProvider(req.user.id)));
+}
+
+/** The provider edits his own coverage areas (active areas only, at least one). Effective at once. */
+async function setOwnAreas(req, res) {
+  const areaIds = req.body.area_ids;
+  if ((await providerRepo.countActiveAreas(areaIds)) !== areaIds.length) {
+    throw new AppError('One or more areas do not exist', 400, 'INVALID_AREA');
+  }
+  await providerRepo.withTransaction(async (client) => {
+    await providerRepo.replaceAreas(req.user.id, areaIds, client);
+    await providerRepo.clearPlaceOutsideCoverage(req.user.id, client);
+  });
+  audit('PROVIDER_AREAS_SELF_UPDATED', {
+    userId: req.user.id, role: req.user.role, targetId: req.user.id, targetType: 'provider', ip: req.ip, details: areaIds,
+  });
   return res.json(present(await loadProvider(req.user.id)));
 }
 
@@ -151,6 +188,8 @@ module.exports = {
   getMe,
   updateProvider,
   setAvailability,
+  setPlace,
+  setOwnAreas,
   deleteProvider,
   getProviderRatings,
   uploadAvatar,

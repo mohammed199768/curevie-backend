@@ -110,8 +110,31 @@ const updateProviderSchema = Joi.object({
   ...providerMatchingFields,
 }).min(1);
 
+// Where the provider is working now: one of his coverage areas and, optionally, his point on the map
+// (both coordinates or neither; null clears the point).
+const placeLat = Joi.number().min(-90).max(90).allow(null);
+const placeLng = Joi.number().min(-180).max(180).allow(null);
+const bothOrNeither = (value, helpers) => ((value.lat === null || value.lat === undefined) !== (value.lng === null || value.lng === undefined)
+  ? helpers.message('lat and lng must be sent together')
+  : value);
+
+// Going online may carry the place in the same call (older app versions send is_available alone).
 const providerAvailabilitySchema = Joi.object({
   is_available: Joi.boolean().required(),
+  area_id: uuid,
+  lat: placeLat,
+  lng: placeLng,
+}).with('lat', 'area_id').with('lng', 'area_id').custom(bothOrNeither);
+
+const providerPlaceSchema = Joi.object({
+  area_id: uuid.required(),
+  lat: placeLat,
+  lng: placeLng,
+}).custom(bothOrNeither);
+
+// A provider edits his own coverage: at least one area always remains.
+const providerOwnAreasSchema = Joi.object({
+  area_ids: Joi.array().items(uuid).min(1).max(100).unique().required(),
 });
 
 const providerListQuerySchema = Joi.object({
@@ -254,6 +277,8 @@ module.exports = {
   createProviderSchema,
   updateProviderSchema,
   providerAvailabilitySchema,
+  providerPlaceSchema,
+  providerOwnAreasSchema,
   providerListQuerySchema,
   categorySchema,
   reorderSchema,

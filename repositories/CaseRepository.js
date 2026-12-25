@@ -447,6 +447,44 @@ class CaseRepository extends BaseRepository {
     );
   }
 
+  /**
+   * The hiring system's map (R-018): every case that is not final, plus the final ones changed in the last `days`.
+   * Carries the patient's name, phone and address, the area, and each line with its provider. Newest first.
+   */
+  async listForHiring(finalStatuses, days, limit, client = null) {
+    const result = await this._query(
+      `SELECT c.id, c.reference_number, c.status, c.created_at, c.updated_at, c.scheduled_for, c.closed_at, c.cancelled_at,
+              (c.patient_id IS NULL) AS is_guest,
+              COALESCE(p.full_name, c.guest_name) AS patient_name,
+              COALESCE(p.phone, c.guest_phone) AS patient_phone,
+              COALESCE(NULLIF(c.address, ''), NULLIF(c.guest_address, ''), NULLIF(p.address, '')) AS address,
+              CASE WHEN a.id IS NULL THEN NULL
+                   ELSE json_build_object('slug', a.slug, 'name_ar', a.name_ar, 'name_en', a.name_en) END AS area,
+              CASE WHEN lp.id IS NULL THEN NULL
+                   ELSE json_build_object('id', lp.id, 'full_name', lp.full_name) END AS lead_provider,
+              COALESCE((
+                SELECT json_agg(json_build_object(
+                         'id', cs.id, 'name', cs.item_name, 'status', cs.status,
+                         'provider', CASE WHEN sp.id IS NULL THEN NULL
+                                          ELSE json_build_object('id', sp.id, 'full_name', sp.full_name, 'phone', sp.phone) END
+                       ) ORDER BY cs.created_at, cs.id)
+                FROM case_services cs
+                LEFT JOIN service_providers sp ON sp.id = cs.provider_id
+                WHERE cs.case_id = c.id
+              ), '[]'::json) AS services
+       FROM cases c
+       LEFT JOIN patients p ON p.id = c.patient_id
+       LEFT JOIN areas a ON a.id = c.area_id
+       LEFT JOIN service_providers lp ON lp.id = c.lead_provider_id
+       WHERE c.status::text <> ALL($1::text[]) OR c.updated_at >= NOW() - make_interval(days => $2::int)
+       ORDER BY c.created_at DESC, c.id
+       LIMIT $3`,
+      [finalStatuses, days, limit],
+      client
+    );
+    return result.rows;
+  }
+
   async listLifecycleEvents(caseId, client = null) {
     const result = await this._query(
       `SELECT id, case_id, case_service_id, actor_id, actor_role, event_type, notes, created_at

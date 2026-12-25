@@ -251,18 +251,27 @@ Patients:
 Providers:
 - `POST /providers` admin `{ full_name, email, password, phone?, type: DOCTOR|NURSE|LAB_TECH|RADIOLOGY_TECH, area_ids?: uuid[], gender?: MALE|FEMALE|null, serves_children?: boolean (default true), serves_adults?: boolean (default true) }`
 - `GET /providers` admin `?page&limit&search&type&is_active&is_available&area_id`
-- `GET /providers/me` provider · `PUT /providers/me/availability` `{ is_available }` (online/offline toggle)
+- `GET /providers/me` provider · `PUT /providers/me/availability` `{ is_available, area_id?, lat?, lng? }` (online/offline toggle; going
+  online may carry where the provider is working: `area_id` must be one of his coverage areas, else 400 `AREA_NOT_COVERED`;
+  `lat`/`lng` together or not at all; `is_available` alone still works and leaves the place as it is; going offline keeps it)
+- `PUT /providers/me/location` provider `{ area_id, lat?, lng? }` — change the place while online (`lat`/`lng` null or left out = no point)
+- `PUT /providers/me/areas` provider `{ area_ids: uuid[] }` — the provider edits his own coverage: active areas only (400
+  `INVALID_AREA`), at least one, effective at once; an area that leaves the coverage (here or by an admin) clears the place
 - `GET /providers/:id` / `PUT /providers/:id` — admin: `full_name, phone, type, is_active, is_available, area_ids, gender, serves_children, serves_adults`; self: `full_name, phone, is_available` only (403 otherwise)
 - `PUT /providers/:id/avatar` multipart `file` · `DELETE /providers/:id` admin (409 `PROVIDER_HAS_OPEN_JOBS`)
 - `GET /providers/:id/ratings?page&limit` (admin or self) → `{ summary: { total_ratings, average_rating }, data: [{ rating, comment, service_name, patient_name, created_at, case_id, case_reference_number }], pagination }`
 
-Provider object: `{ id, full_name, email, phone, type, is_active, is_available, avatar_url, gender, serves_children, serves_adults, areas: [{ id, slug, name_ar, name_en }], open_jobs, average_rating, total_ratings, created_at }`.
+Provider object: `{ id, full_name, email, phone, type, is_active, is_available, avatar_url, gender, serves_children, serves_adults, areas: [{ id, slug, name_ar, name_en }], current_area: { id, slug, name_ar, name_en } | null, current_lat, current_lng, current_place_at, open_jobs, average_rating, total_ratings, created_at }`.
+`current_area` / `current_lat` / `current_lng` = where the provider last said he is working (R-018): information only, case assignment does not use it.
 `is_active` = account enabled by admin (login); `is_available` = provider is online and accepting jobs.
 
 Hiring system feed (R-016), read only, not for the frontends:
-- `GET /integrations/hiring/online-providers` with `Authorization: Bearer <HIRING_SYNC_TOKEN>` (its own fixed key of at
+- `GET /integrations/hiring/online-providers[?include=offline]` with `Authorization: Bearer <HIRING_SYNC_TOKEN>` (its own fixed key of at
   least 32 characters; unset, short or wrong = 401 `NO_TOKEN`; an admin token is not accepted)
-  → `{ data: [{ id, full_name, phone, type, is_available, connected, last_seen_at, areas: [{ slug, name_ar, name_en }] }], generated_at, grace_seconds }`.
+  → `{ data: [{ id, full_name, phone, type, is_available, online, connected, last_seen_at, areas: [{ slug, name_ar, name_en }], current_area: { slug, name_ar, name_en } | null, location: { lat, lng, at } | null, place_at }], generated_at, grace_seconds }`.
+  With `include=offline` every enabled provider is listed (`online: false` for the rest), so the last place of someone who left is still known.
+- `GET /integrations/hiring/cases[?days=14]` (same key; `days` 1-90) → `{ data: [{ id, reference_number, status, created_at, updated_at, scheduled_for, closed_at, cancelled_at, is_guest, patient_name, patient_phone, address, area: { slug, name_ar, name_en } | null, lead_provider: { id, full_name } | null, services: [{ id, name, status, provider: { id, full_name, phone } | null }] }], generated_at, days, limit }`:
+  every case that is not `CLOSED`/`CANCELLED`, plus those changed in the last `days`, newest first, at most 2000. Patient contact details are included on the owner's request. A case has no coordinates.
   Lists enabled providers whose app has a live socket now (`connected: true`, `last_seen_at` = now) or had one within
   `grace_seconds` (120; the socket is reopened each time the access token expires). `last_seen_at` is stamped on
   `service_providers` when a provider's socket connects and when it disconnects. `Cache-Control: no-store`.

@@ -1985,7 +1985,11 @@ test('hiring sync: the online-providers feed needs its own key and lists provide
     const live = await feed(key);
     assert.equal(live.body.data.length, 1, JSON.stringify(live.body));
     const row = live.body.data[0];
-    assert.deepEqual(Object.keys(row).sort(), ['areas', 'connected', 'full_name', 'id', 'is_available', 'last_seen_at', 'phone', 'type']);
+    assert.deepEqual(Object.keys(row).sort(), ['areas', 'connected', 'current_area', 'full_name', 'id', 'is_available', 'last_seen_at',
+      'location', 'online', 'phone', 'place_at', 'type']);
+    assert.equal(row.online, true);
+    assert.equal(row.current_area, null);
+    assert.equal(row.location, null);
     assert.equal(row.id, doctorId);
     assert.equal(row.full_name, 'Dr Area');
     assert.equal(row.phone, '0790000111');
@@ -2021,6 +2025,147 @@ test('hiring sync: the online-providers feed needs its own key and lists provide
     assert.equal((await feed(key)).body.data.length, 1);
   } finally {
     await pool.query('UPDATE service_providers SET is_active = TRUE, phone = NULL, last_seen_at = NULL WHERE id = $1', [doctorId]);
+    if (saved === undefined) delete process.env.HIRING_SYNC_TOKEN; else process.env.HIRING_SYNC_TOKEN = saved;
+  }
+});
+
+test('a provider sets where he is working, edits his own coverage areas, and the hiring feeds show it', { skip }, async () => {
+  const saved = process.env.HIRING_SYNC_TOKEN;
+  const key = 'hiring-sync-test-key-'.padEnd(40, 'p');
+  const made = await api('POST', '/providers', {
+    token: tokens.admin,
+    body: { full_name: 'Place Nurse', email: 'place.nurse@test.io', password: 'Passw0rd!', phone: '0790000222', type: 'NURSE', area_ids: [ids.area] },
+  });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const nurseId = made.body.id;
+  assert.equal(made.body.current_area, null);
+  assert.equal(made.body.current_lat, null);
+  const nurse = (await login('place.nurse@test.io', 'Passw0rd!', 'PROVIDER')).token;
+  const put = (path, body, token = nurse) => api('PUT', `/providers/me/${path}`, { token, body });
+  const off = await pool.query("INSERT INTO areas (slug, name_ar, name_en, is_active) VALUES ('closed_area', 'مغلقة', 'Closed', FALSE) RETURNING id");
+  process.env.HIRING_SYNC_TOKEN = key;
+
+  try {
+    // His own coverage: active areas only, never empty, effective at once.
+    assert.equal((await put('areas', { area_ids: [] })).status, 400);
+    assert.equal((await put('areas', {})).status, 400);
+    assert.equal((await put('areas', { area_ids: [ids.area, '11111111-1111-4111-8111-111111111111'] })).body.code, 'INVALID_AREA');
+    assert.equal((await put('areas', { area_ids: [ids.area, off.rows[0].id] })).body.code, 'INVALID_AREA', 'a switched-off area cannot be picked');
+    assert.equal((await put('areas', { area_ids: [ids.area, ids.otherArea] }, tokens.admin)).status, 403, 'only the provider himself');
+    const widened = await put('areas', { area_ids: [ids.area, ids.otherArea] });
+    assert.equal(widened.status, 200, JSON.stringify(widened.body));
+    assert.deepEqual(widened.body.areas.map((area) => area.slug).sort(), ['abdoun', 'khalda']);
+
+    // Where he is now: one of his areas, with or without a point on the map.
+    const elsewhere = await pool.query("SELECT id FROM areas WHERE slug = 'sweileh'");
+    assert.equal((await put('location', { area_id: elsewhere.rows[0].id })).body.code, 'AREA_NOT_COVERED');
+    assert.equal((await put('location', {})).status, 400);
+    assert.equal((await put('location', { area_id: ids.area, lat: 31.95 })).status, 400, 'half a point is refused');
+    assert.equal((await put('location', { area_id: ids.area, lat: 95, lng: 35.9 })).status, 400);
+    assert.equal((await put('location', { area_id: ids.area }, tokens.admin)).status, 403);
+    const stamp = async () => (await pool.query('SELECT updated_at, is_available FROM service_providers WHERE id = $1', [nurseId])).rows[0];
+    const before = await stamp();
+    const placed = await put('location', { area_id: ids.area, lat: 31.9488, lng: 35.8927 });
+    assert.equal(placed.status, 200, JSON.stringify(placed.body));
+    assert.deepEqual(placed.body.current_area, { id: ids.area, slug: 'abdoun', name_ar: 'عبدون', name_en: 'Abdoun' });
+    assert.equal(placed.body.current_lat, 31.9488);
+    assert.equal(placed.body.current_lng, 35.8927);
+    assert.ok(!Number.isNaN(Date.parse(placed.body.current_place_at)));
+    assert.equal((await stamp()).updated_at.getTime(), before.updated_at.getTime(), 'a place is not a profile change');
+    const noPin = await put('location', { area_id: ids.area, lat: null, lng: null });
+    assert.equal(noPin.body.current_area.slug, 'abdoun');
+    assert.equal(noPin.body.current_lat, null);
+    assert.equal(noPin.body.current_lng, null);
+
+    // Going online can carry the place; going offline keeps the last one; the older call still works.
+    assert.equal((await put('availability', { is_available: true, area_id: elsewhere.rows[0].id })).body.code, 'AREA_NOT_COVERED');
+    assert.equal((await put('availability', { is_available: true, lat: 31.9, lng: 35.9 })).status, 400, 'a point needs its area');
+    const online = await put('availability', { is_available: true, area_id: ids.otherArea, lat: 31.9912, lng: 35.8312 });
+    assert.equal(online.status, 200, JSON.stringify(online.body));
+    assert.equal(online.body.is_available, true);
+    assert.equal(online.body.current_area.slug, 'khalda');
+    assert.equal(online.body.current_lat, 31.9912);
+    const offline = await put('availability', { is_available: false });
+    assert.equal(offline.body.is_available, false);
+    assert.equal(offline.body.current_area.slug, 'khalda', 'the last place stays');
+    assert.equal(offline.body.current_lng, 35.8312);
+    assert.equal((await put('availability', { is_available: true, surprise: 1 })).body.current_area.slug, 'khalda');
+
+    // The hiring feed: not online, so only listed with include=offline, with the last place.
+    await pool.query('UPDATE service_providers SET last_seen_at = NULL');
+    const feed = (query = '') => api('GET', `/integrations/hiring/online-providers${query}`, { token: key });
+    assert.deepEqual((await feed()).body.data, []);
+    assert.equal((await feed('?include=everything')).status, 400);
+    const everyone = await feed('?include=offline');
+    assert.equal(everyone.status, 200, JSON.stringify(everyone.body));
+    const listed = everyone.body.data.find((row) => row.id === nurseId);
+    assert.ok(listed, 'an offline provider is listed with include=offline');
+    assert.equal(listed.online, false);
+    assert.equal(listed.connected, false);
+    assert.equal(listed.last_seen_at, null);
+    assert.deepEqual(listed.current_area, { slug: 'khalda', name_ar: 'خلدا', name_en: 'Khalda' });
+    assert.equal(listed.location.lat, 31.9912);
+    assert.equal(listed.location.lng, 35.8312);
+    assert.equal(listed.location.at, listed.place_at);
+    assert.ok(everyone.body.data.every((row) => typeof row.online === 'boolean'));
+    const socket = socketClient(nurse);
+    await socket.next('connect');
+    const live = (await feed()).body.data;
+    assert.deepEqual(live.map((row) => [row.id, row.online, row.connected]), [[nurseId, true, true]]);
+    assert.equal(live[0].current_area.slug, 'khalda');
+    socket.close();
+
+    // Dropping the area he is in forgets the place (by himself, or by an admin).
+    const narrowed = await put('areas', { area_ids: [ids.area] });
+    assert.equal(narrowed.body.current_area, null);
+    assert.equal(narrowed.body.current_lat, null);
+    assert.equal((await put('location', { area_id: ids.area, lat: 31.9488, lng: 35.8927 })).status, 200);
+    const byAdmin = await api('PUT', `/providers/${nurseId}`, { token: tokens.admin, body: { area_ids: [ids.otherArea] } });
+    assert.equal(byAdmin.status, 200, JSON.stringify(byAdmin.body));
+    assert.equal(byAdmin.body.current_area, null);
+
+    // The cases feed: its own key, a bounded window, every open case and the patient's contact details.
+    const cases = (query = '', token = key) => api('GET', `/integrations/hiring/cases${query}`, { token });
+    assert.equal((await cases('', tokens.admin)).status, 401);
+    assert.equal((await cases('?days=0')).status, 400);
+    assert.equal((await cases('?days=91')).status, 400);
+    assert.equal((await api('POST', '/integrations/hiring/cases', { token: key })).status, 404, 'read only');
+    const all = await cases();
+    assert.equal(all.status, 200, JSON.stringify(all.body).slice(0, 300));
+    assert.equal(all.body.days, 14);
+    assert.equal(all.headers.get('cache-control'), 'no-store');
+    const expected = await pool.query("SELECT COUNT(*)::int AS count FROM cases WHERE status NOT IN ('CLOSED', 'CANCELLED') OR updated_at >= NOW() - INTERVAL '14 days'");
+    assert.ok(expected.rows[0].count > 3);
+    assert.equal(all.body.data.length, expected.rows[0].count);
+    const row = all.body.data.find((item) => item.services.some((line) => line.provider));
+    assert.ok(row, 'a case with an assigned line');
+    assert.deepEqual(Object.keys(row).sort(), ['address', 'area', 'cancelled_at', 'closed_at', 'created_at', 'id', 'is_guest', 'lead_provider',
+      'patient_name', 'patient_phone', 'reference_number', 'scheduled_for', 'services', 'status', 'updated_at']);
+    const db = (await pool.query(
+      `SELECT c.status, c.reference_number, COALESCE(p.full_name, c.guest_name) AS name, COALESCE(p.phone, c.guest_phone) AS phone, a.slug,
+              (SELECT COUNT(*)::int FROM case_services cs WHERE cs.case_id = c.id) AS lines
+       FROM cases c LEFT JOIN patients p ON p.id = c.patient_id LEFT JOIN areas a ON a.id = c.area_id WHERE c.id = $1`, [row.id])).rows[0];
+    assert.equal(row.status, db.status);
+    assert.equal(row.reference_number, db.reference_number);
+    assert.equal(row.patient_name, db.name);
+    assert.equal(row.patient_phone, db.phone);
+    assert.equal(row.area ? row.area.slug : null, db.slug);
+    assert.equal(row.services.length, db.lines);
+    const line = row.services.find((item) => item.provider);
+    assert.deepEqual(Object.keys(line).sort(), ['id', 'name', 'provider', 'status']);
+    assert.deepEqual(Object.keys(line.provider).sort(), ['full_name', 'id', 'phone']);
+    assert.ok(all.body.data.some((item) => item.address), 'addresses are carried');
+    // Old closed cases fall out of the window; open ones never do.
+    await pool.query("UPDATE cases SET updated_at = NOW() - INTERVAL '30 days' WHERE status IN ('CLOSED', 'CANCELLED')");
+    const recent = await cases('?days=7');
+    assert.ok(recent.body.data.every((item) => !['CLOSED', 'CANCELLED'].includes(item.status)));
+    assert.ok(recent.body.data.length > 0);
+    assert.ok((await cases('?days=60')).body.data.length > recent.body.data.length);
+  } finally {
+    await pool.query("UPDATE cases SET updated_at = NOW() WHERE status IN ('CLOSED', 'CANCELLED')");
+    await pool.query('DELETE FROM refresh_tokens WHERE user_id = $1', [nurseId]);
+    await pool.query('DELETE FROM service_providers WHERE id = $1', [nurseId]);
+    await pool.query("DELETE FROM areas WHERE slug = 'closed_area'");
     if (saved === undefined) delete process.env.HIRING_SYNC_TOKEN; else process.env.HIRING_SYNC_TOKEN = saved;
   }
 });

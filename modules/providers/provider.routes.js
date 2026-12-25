@@ -8,6 +8,8 @@ const {
   createProviderSchema,
   updateProviderSchema,
   providerAvailabilitySchema,
+  providerPlaceSchema,
+  providerOwnAreasSchema,
   providerListQuerySchema,
   providerRatingsQuerySchema,
 } = require('../../utils/schemas');
@@ -30,6 +32,8 @@ router.put(
   validate(providerAvailabilitySchema),
   asyncHandler(controller.setAvailability)
 );
+router.put('/me/location', providerOnly, apiLimiter, validate(providerPlaceSchema), asyncHandler(controller.setPlace));
+router.put('/me/areas', providerOnly, apiLimiter, validate(providerOwnAreasSchema), asyncHandler(controller.setOwnAreas));
 
 router.get('/:id', readLimiter, validate(idParams, 'params'), selfOrAdmin, asyncHandler(controller.getProvider));
 router.put(
