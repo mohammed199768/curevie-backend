@@ -2289,6 +2289,53 @@ test('provider import tool: a plan writes nothing, apply creates accounts with r
   }
 });
 
+test('an admin sets a provider password: only the new one works and the open session ends', { skip }, async () => {
+  const email = 'reset.nurse@test.io';
+  const made = await api('POST', '/providers', {
+    token: tokens.admin,
+    body: { full_name: 'Reset Nurse', email, password: 'Passw0rd!', type: 'NURSE', area_ids: [ids.area] },
+  });
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const path = `/providers/${made.body.id}/password`;
+  const session = await login(email, 'Passw0rd!', 'PROVIDER');
+  const signIn = (password) => api('POST', '/auth/login', { body: { email, password, role: 'PROVIDER' } });
+  const refresh = () => fetch(`${baseUrl}/api/v1/auth/refresh`, {
+    method: 'POST',
+    headers: { Cookie: session.cookie.split(';')[0], 'X-Auth-Role': 'PROVIDER' },
+  });
+
+  // Admin only, a real provider, and a password that follows the rule. None of these changes anything.
+  assert.equal((await api('PUT', path, { token: session.token, body: { password: 'NewPassw0rd' } })).status, 403);
+  assert.equal((await api('PUT', path, { token: tokens.patient, body: { password: 'NewPassw0rd' } })).status, 403);
+  assert.equal((await api('PUT', path, { body: { password: 'NewPassw0rd' } })).status, 401);
+  assert.equal((await api('PUT', path, { token: tokens.admin, body: { password: 'short' } })).status, 400);
+  assert.equal((await api('PUT', path, { token: tokens.admin, body: { password: 'alllowercase1' } })).status, 400);
+  assert.equal((await api('PUT', path, { token: tokens.admin, body: {} })).status, 400);
+  const unknown = await api('PUT', '/providers/3f1c2b4a-5d6e-4f70-8a9b-0c1d2e3f4a5b/password', { token: tokens.admin, body: { password: 'NewPassw0rd' } });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.code, 'PROVIDER_NOT_FOUND');
+  assert.equal((await signIn('Passw0rd!')).status, 200);
+
+  const changed = await api('PUT', path, { token: tokens.admin, body: { password: 'NewPassw0rd' } });
+  assert.equal(changed.status, 200, JSON.stringify(changed.body));
+  assert.ok(!JSON.stringify(changed.body).includes('NewPassw0rd'), 'the answer never carries the password');
+
+  assert.equal((await signIn('Passw0rd!')).status, 401);
+  assert.equal((await signIn('NewPassw0rd')).status, 200);
+  assert.equal((await refresh()).status, 401, 'the session opened with the old password is over');
+  const { rows } = await pool.query('SELECT password FROM service_providers WHERE id = $1', [made.body.id]);
+  assert.match(rows[0].password, /^\$2[aby]\$12\$/);
+
+  // A disabled account takes the new password but stays disabled; a deleted one is not found.
+  await api('PUT', `/providers/${made.body.id}`, { token: tokens.admin, body: { is_active: false } });
+  assert.equal((await api('PUT', path, { token: tokens.admin, body: { password: 'Third1Password' } })).status, 200);
+  assert.equal((await signIn('Third1Password')).status, 401);
+  await api('PUT', `/providers/${made.body.id}`, { token: tokens.admin, body: { is_active: true } });
+  assert.equal((await signIn('Third1Password')).status, 200);
+  assert.equal((await api('DELETE', `/providers/${made.body.id}`, { token: tokens.admin })).status, 200);
+  assert.equal((await api('PUT', path, { token: tokens.admin, body: { password: 'Fourth1Password' } })).status, 404);
+});
+
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {
   const del = await api('DELETE', `/patients/${ids.patient}`, { token: tokens.admin });
   assert.equal(del.status, 200);

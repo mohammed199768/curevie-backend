@@ -7,6 +7,7 @@ const { uploadImage } = require('../../utils/upload');
 const {
   createProviderSchema,
   updateProviderSchema,
+  providerPasswordSchema,
   providerAvailabilitySchema,
   providerPlaceSchema,
   providerOwnAreasSchema,
@@ -43,6 +44,14 @@ router.put(
   selfOrAdmin,
   validate(updateProviderSchema),
   asyncHandler(controller.updateProvider)
+);
+router.put(
+  '/:id/password',
+  adminOnly,
+  apiLimiter,
+  validate(idParams, 'params'),
+  validate(providerPasswordSchema),
+  asyncHandler(controller.setPassword)
 );
 router.put(
   '/:id/avatar',

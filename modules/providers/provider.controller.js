@@ -5,6 +5,7 @@ const authService = require('../admin/auth.service');
 const caseService = require('../cases/case.service');
 const { AppError } = require('../../middlewares/errorHandler');
 const { audit } = require('../../utils/logger');
+const { clearLoginLockouts } = require('../../middlewares/rateLimiter');
 const { paginate, paginationMeta } = require('../../utils/pagination');
 const { uploadPublicMedia, deletePublicMedia, toPublicMediaUrl } = require('../../utils/storage');
 
@@ -112,6 +113,18 @@ async function updateProvider(req, res) {
   return res.json(present(await providerRepo.getById(req.params.id)));
 }
 
+/**
+ * The admin gives a provider a new password (a provider has no "forgot password" of his own). His sessions end,
+ * and the failed-login counters of his email are forgotten so the new password works at once.
+ */
+async function setPassword(req, res) {
+  const provider = await loadProvider(req.params.id);
+  await authService.setUserPassword(req.params.id, 'PROVIDER', req.body.password);
+  await clearLoginLockouts('PROVIDER', provider.email);
+  auditProvider(req, 'PROVIDER_PASSWORD_SET');
+  return res.json({ message: 'Password changed' });
+}
+
 async function setAvailability(req, res) {
   const { is_available: isAvailable, area_id: areaId, lat, lng } = req.body;
   if (areaId) await assertCoversArea(req.user.id, areaId);
@@ -187,6 +200,7 @@ module.exports = {
   getProvider,
   getMe,
   updateProvider,
+  setPassword,
   setAvailability,
   setPlace,
   setOwnAreas,

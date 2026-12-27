@@ -260,6 +260,9 @@ Providers:
 - `PUT /providers/me/areas` provider `{ area_ids: uuid[] }` — the provider edits his own coverage: active areas only (400
   `INVALID_AREA`), at least one, effective at once; an area that leaves the coverage (here or by an admin) clears the place
 - `GET /providers/:id` / `PUT /providers/:id` — admin: `full_name, phone, type, is_active, is_available, area_ids, gender, serves_children, serves_adults`; self: `full_name, phone, is_available` only (403 otherwise)
+- `PUT /providers/:id/password` admin `{ password }` (the usual password rule, else 400) → `{ message }`. Gives the provider a new
+  password: his sessions end (as after change-password) and the failed-login counters of his email are forgotten, so the new
+  password works at once. A disabled account stays disabled. 404 `PROVIDER_NOT_FOUND` for an unknown or deleted provider.
 - `PUT /providers/:id/avatar` multipart `file` · `DELETE /providers/:id` admin (409 `PROVIDER_HAS_OPEN_JOBS`)
 - `GET /providers/:id/ratings?page&limit` (admin or self) → `{ summary: { total_ratings, average_rating }, data: [{ rating, comment, service_name, patient_name, created_at, case_id, case_reference_number }], pagination }`
 

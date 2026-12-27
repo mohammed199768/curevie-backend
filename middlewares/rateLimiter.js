@@ -67,8 +67,11 @@ function createLimiter(opts) {
   };
 }
 
+const LOGIN_PREFIX = 'auth-login';
+const LOGIN_ACCOUNT_PREFIX = 'auth-login-account';
+
 const loginLimiter = createLimiter({
-  prefix: 'auth-login',
+  prefix: LOGIN_PREFIX,
   windowMs: 15 * 60 * 1000,
   max: isDevelopment ? 200 : 5,
   keyGenerator: (req) =>
@@ -88,7 +91,7 @@ const loginLimiter = createLimiter({
 
 // Per-account cap independent of IP, against distributed password guessing.
 const loginAccountLimiter = createLimiter({
-  prefix: 'auth-login-account',
+  prefix: LOGIN_ACCOUNT_PREFIX,
   windowMs: 60 * 60 * 1000,
   max: isDevelopment ? 500 : 20,
   keyGenerator: (req) => buildLimiterKey(normalizeRole(req.body?.role), normalizeValue(req.body?.email)),
@@ -100,6 +103,32 @@ const loginAccountLimiter = createLimiter({
     res.status(429).json(options.message);
   },
 });
+
+/**
+ * Forgets the failed-login counters of one account, so a password an admin has just set works at once instead of
+ * after the lockout runs out. Best effort: without Redis the counters live in memory and simply expire.
+ * Returns how many counters were removed.
+ */
+async function clearLoginLockouts(role, email, redis = null) {
+  try {
+    const client = redis || await getClient();
+    if (!client) return 0;
+    const account = buildLimiterKey(normalizeRole(role), normalizeValue(email));
+    const keys = [`rl:${LOGIN_ACCOUNT_PREFIX}:${account}`];
+    // The per-address counters carry the caller's address in front of the account.
+    const pattern = `rl:${LOGIN_PREFIX}:*:${account.replace(/[\\*?[\]]/g, '\\$&')}`;
+    let cursor = '0';
+    do {
+      const [next, found] = await client.scan(cursor, 'MATCH', pattern, 'COUNT', 200);
+      cursor = next;
+      keys.push(...found);
+    } while (cursor !== '0');
+    return await client.del(...keys);
+  } catch (err) {
+    logger.warn('Could not clear the login lockouts', { message: err.message });
+    return 0;
+  }
+}
 
 const registerLimiter = createLimiter({
   prefix: 'auth-register',
@@ -225,6 +254,7 @@ module.exports = {
   authLimiter: loginLimiter,
   loginLimiter,
   loginAccountLimiter,
+  clearLoginLockouts,
   registerLimiter,
   refreshLimiter,
   logoutLimiter,

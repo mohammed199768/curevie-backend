@@ -45,13 +45,18 @@ async function changeUserPassword({ userId, role, currentPassword, newPassword }
   if (!user.password) return { noPassword: true };
   if (!(await bcrypt.compare(currentPassword, user.password))) return { invalidCurrentPassword: true };
 
+  await setUserPassword(userId, role, newPassword);
+  return { success: true };
+}
+
+/** Stores a new password and ends every session of the account, so it has to log in again with it. */
+async function setUserPassword(userId, role, newPassword) {
   const hashedPassword = await bcrypt.hash(newPassword, 12);
   await authRepo.withTransaction(async (client) => {
     await authRepo.updatePassword(userId, role, hashedPassword, client);
     await authRepo.revokeAllUserTokens(userId, role, client);
   });
   await revokeAccessTokens(userId, role);
-  return { success: true };
 }
 
 /** Ends every session of an account at once: refresh tokens, live access tokens and sockets. */
@@ -66,5 +71,6 @@ module.exports = {
   verifyCredentials,
   issueSession,
   changeUserPassword,
+  setUserPassword,
   endAllSessions,
 };

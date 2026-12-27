@@ -110,6 +110,9 @@ const updateProviderSchema = Joi.object({
   ...providerMatchingFields,
 }).min(1);
 
+// A new password the admin gives a provider (the rule of every Curevie password).
+const providerPasswordSchema = Joi.object({ password: password.required() });
+
 // Where the provider is working now: one of his coverage areas and, optionally, his point on the map
 // (both coordinates or neither; null clears the point).
 const placeLat = Joi.number().min(-90).max(90).allow(null);
@@ -276,6 +279,7 @@ module.exports = {
   vipSchema,
   createProviderSchema,
   updateProviderSchema,
+  providerPasswordSchema,
   providerAvailabilitySchema,
   providerPlaceSchema,
   providerOwnAreasSchema,

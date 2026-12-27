@@ -74,3 +74,35 @@ test('stored file keys map to safe content types', () => {
   assert.equal(mimeTypeForKey('bunny:private/x.JPG'), 'image/jpeg');
   assert.equal(mimeTypeForKey('evil.html'), 'application/octet-stream');
 });
+
+test('clearing login lockouts removes the counters of one account only', async () => {
+  process.env.JWT_SECRET = process.env.JWT_SECRET || 'test-access-secret';
+  process.env.JWT_REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'test-refresh-secret';
+  const { clearLoginLockouts } = require('../middlewares/rateLimiter');
+  // Keys as the two login limiters write them: rl:<prefix>:<address>:<ROLE>:<email> and rl:<prefix>:<ROLE>:<email>.
+  const keys = new Set([
+    'rl:auth-login:10.0.0.7:PROVIDER:nurse@test.io',
+    'rl:auth-login:2001:db8::1:PROVIDER:nurse@test.io',
+    'rl:auth-login-account:PROVIDER:nurse@test.io',
+    'rl:auth-login:10.0.0.7:PROVIDER:xnurse@test.io',
+    'rl:auth-login:10.0.0.7:PATIENT:nurse@test.io',
+    'rl:auth-login-account:PROVIDER:other@test.io',
+    'rl:api:10.0.0.7',
+  ]);
+  const globToRegex = (glob) => new RegExp(`^${glob.replace(/[.+^${}()|]/g, '\\$&').replace(/\*/g, '.*')}$`);
+  const fake = {
+    scan: async (cursor, _match, pattern) => ['0', [...keys].filter((key) => globToRegex(pattern).test(key))],
+    del: async (...list) => list.filter((key) => keys.delete(key)).length,
+  };
+
+  assert.equal(await clearLoginLockouts('provider', 'Nurse@Test.io', fake), 3);
+  assert.deepEqual([...keys].sort(), [
+    'rl:api:10.0.0.7',
+    'rl:auth-login-account:PROVIDER:other@test.io',
+    'rl:auth-login:10.0.0.7:PATIENT:nurse@test.io',
+    'rl:auth-login:10.0.0.7:PROVIDER:xnurse@test.io',
+  ]);
+  assert.equal(await clearLoginLockouts('PROVIDER', 'nobody@test.io', fake), 0);
+  // A Redis failure never reaches the caller: the counters expire by themselves.
+  assert.equal(await clearLoginLockouts('PROVIDER', 'nurse@test.io', { scan: async () => { throw new Error('down'); } }), 0);
+});
