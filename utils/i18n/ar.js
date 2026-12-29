@@ -102,6 +102,8 @@ const strings = {
   },
   labels: {
     guest: 'زائر',
+    // Stored as the address of an order whose place was given only as a point on the map.
+    map_location: 'الموقع محدد على الخريطة',
     registered_patient: 'مريض مسجل',
     provider: 'مقدم الخدمة',
   },

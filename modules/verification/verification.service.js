@@ -311,7 +311,8 @@ async function applyGuestVerification(client, caseId, { guestPhone, phoneToken, 
   const missing = [];
   const phoneOk = phoneTokenMatches(phoneToken, guestPhone);
   if (rules.require_phone && !phoneOk) missing.push('phone');
-  if (rules.require_id && !idDocumentToken) missing.push('id_document');
+  // The ID is not asked for before the order any more: the guest sends it from the tracking page afterwards
+  // (saveGuestOrderIdDocument). A token from an older page that still uploads first is honoured.
   if (missing.length) {
     throw new AppError('Verify your identity before ordering', 403, 'VERIFICATION_REQUIRED', { missing });
   }
@@ -319,8 +320,131 @@ async function applyGuestVerification(client, caseId, { guestPhone, phoneToken, 
   if (phoneOk) await client.query('UPDATE cases SET guest_phone_verified_at = NOW() WHERE id = $1', [caseId]);
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// ID photo for a guest order that already exists (sent from the tracking page)
+// ---------------------------------------------------------------------------------------------------------
+
+/** What the tracking page may know about the order's ID: needed or not, sent or not, the check's verdict. */
+async function guestOrderIdentity(caseRow) {
+  const rules = await requirements();
+  const uploaded = Boolean(caseRow.guest_has_id_document ?? caseRow.guest_id_document_key);
+  const check = uploaded && caseRow.guest_id_check_id ? await idChecks.getCheck(caseRow.guest_id_check_id) : null;
+  const view = check ? idChecks.patientView(check) : null;
+  return {
+    id_required: rules.require_id,
+    id_uploaded: uploaded,
+    // Sent, and either accepted by the check or sent before checks existed (no check row).
+    id_accepted: uploaded && (!check || idChecks.isAccepted(check.status)),
+    // The tracking link can be opened by whoever holds it: the names read from the document stay out.
+    id_check: view ? { ...view, document: null } : null,
+  };
+}
+
+async function readGuestOrder(db, caseId, lock = false) {
+  const { rows } = await db.query(
+    `SELECT id, patient_id, status, guest_name, guest_phone, guest_id_document_key, guest_id_check_id
+     FROM cases WHERE id = $1${lock ? ' FOR UPDATE' : ''}`,
+    [caseId]
+  );
+  const order = rows[0];
+  if (!order || order.patient_id) throw new AppError('Order not found', 404, 'NOT_FOUND');
+  return order;
+}
+
+async function assertOrderAwaitsId(db, order) {
+  if (order.status === 'CANCELLED') throw new AppError('This order was cancelled', 409, 'ORDER_CANCELLED');
+  if (!order.guest_id_document_key) return;
+  const check = order.guest_id_check_id ? await idChecks.getCheck(order.guest_id_check_id, db) : null;
+  if (!check || idChecks.isAccepted(check.status)) {
+    throw new AppError('The ID for this order was already received', 409, 'ID_ALREADY_ACCEPTED');
+  }
+}
+
+/** Throws unless this guest order can still take an ID photo (none yet, or one the check refused). */
+async function assertGuestOrderAwaitsId(caseId) {
+  await assertOrderAwaitsId(pool, await readGuestOrder(pool, caseId));
+}
+
+/**
+ * Checks the photo against the name on the order and attaches it to the order. A photo the check refused can be
+ * replaced; the refused one is deleted unless the guest already asked the admin to look at it.
+ * @returns {{ identity: object, case_status: string }}
+ */
+async function saveGuestOrderIdDocument(caseId, file) {
+  if (!ID_PHOTO_TYPES.has(file.mimetype)) {
+    throw new AppError('Upload a photo of the ID (JPG, PNG or WebP)', 400, 'ID_PHOTO_REQUIRED');
+  }
+  const before = await readGuestOrder(pool, caseId);
+  await assertOrderAwaitsId(pool, before);
+  // Read before any write: the reader can take a moment and must not hold a database connection.
+  const result = await idChecks.runCheck(file.buffer, { name: before.guest_name || null, requireAdult: true });
+  const key = await savePrivateFile(file.buffer, { folder: 'id-documents', mimeType: file.mimetype });
+  const client = await pool.connect();
+  let replaced = [];
+  try {
+    await client.query('BEGIN');
+    const order = await readGuestOrder(client, caseId, true);
+    await assertOrderAwaitsId(client, order);
+    const { rows: previous } = await client.query(
+      `SELECT u.id, u.file_key, c.contact_requested_at
+       FROM id_document_uploads u LEFT JOIN id_checks c ON c.upload_id = u.id
+       WHERE u.case_id = $1`,
+      [caseId]
+    );
+    const { rows } = await client.query(
+      `INSERT INTO id_document_uploads (file_key, file_name, file_mime, expires_at, used_at, case_id)
+       VALUES ($1, $2, $3, NOW(), NOW(), $4) RETURNING id`,
+      [key, String(file.originalname || '').slice(0, 255), file.mimetype, caseId]
+    );
+    const checkId = await idChecks.insertCheck(client, result, { uploadId: rows[0].id });
+    await client.query(
+      `UPDATE cases SET guest_id_document_key = $2, guest_id_document_name = $3, guest_id_document_mime = $4,
+         guest_id_check_id = $5, updated_at = NOW()
+       WHERE id = $1`,
+      [caseId, key, String(file.originalname || '').slice(0, 255), file.mimetype, checkId]
+    );
+    replaced = previous.filter((row) => !row.contact_requested_at);
+    if (replaced.length) {
+      await client.query('DELETE FROM id_document_uploads WHERE id = ANY($1::uuid[])', [replaced.map((row) => row.id)]);
+    }
+    await client.query('COMMIT');
+    await Promise.all(replaced.map((row) => deleteStoredFile(row.file_key).catch(() => {})));
+    const check = await idChecks.getCheck(checkId);
+    const view = idChecks.patientView(check);
+    return {
+      case_status: order.status,
+      identity: {
+        id_required: (await requirements()).require_id,
+        id_uploaded: true,
+        id_accepted: idChecks.isAccepted(check.status),
+        id_check: { ...view, document: null },
+      },
+    };
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    await deleteStoredFile(key).catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** "Contact the admin" for the order's refused ID, with the name and phone already on the order. */
+async function requestGuestOrderIdHelp(caseId, note) {
+  const order = await readGuestOrder(pool, caseId);
+  const { rows } = await pool.query('SELECT upload_id FROM id_checks WHERE id = $1', [order.guest_id_check_id]);
+  if (!rows[0]?.upload_id) throw new AppError('Upload the ID document first', 404, 'ID_CHECK_NOT_FOUND');
+  return idChecks.contactAdmin({
+    user: null, idDocumentToken: rows[0].upload_id, name: order.guest_name, phone: order.guest_phone, note,
+  });
+}
+
 module.exports = {
   requirements,
+  guestOrderIdentity,
+  assertGuestOrderAwaitsId,
+  saveGuestOrderIdDocument,
+  requestGuestOrderIdHelp,
   jordanMobile,
   requestPhoneCode,
   confirmPhoneCode,

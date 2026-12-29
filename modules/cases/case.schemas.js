@@ -78,15 +78,21 @@ const insuranceListQuerySchema = Joi.object({
   provider_id: uuid,
 });
 
+// The place of the visit: a typed address, a point on the map, or both. One of the two is enough.
+const addressOrPoint = (value, helpers) => {
+  const hasPoint = value.lat !== null && value.lat !== undefined && value.lng !== null && value.lng !== undefined;
+  return value.address || hasPoint ? value : helpers.message('Type the address or share the location on the map');
+};
+
 const createGuestCaseSchema = Joi.object({
   ...orderFields,
-  address: orderFields.address.required(),
+  address: orderFields.address.allow('', null),
   guest_name: Joi.string().trim().min(2).max(100).required(),
   guest_phone: phone.required(),
   // From POST /verification/id-document and /verification/phone/confirm (setting "verification").
   id_document_token: uuid,
   phone_verification_token: Joi.string().max(2000),
-}).custom(pointTogether);
+}).custom(pointTogether).custom(addressOrPoint);
 
 const listCasesQuerySchema = Joi.object({
   page: Joi.number().integer().min(1).default(1),

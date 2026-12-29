@@ -1285,7 +1285,7 @@ test('identity: ID document once per account, guests verify ID and phone per ord
       items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }], recipient_gender: 'FEMALE', recipient_age_group: 'ADULT',
     };
     const noProof = await api('POST', '/cases/public', { body: guestBody });
-    assert.deepEqual(noProof.body.details?.missing, ['phone', 'id_document']);
+    assert.deepEqual(noProof.body.details?.missing, ['phone'], 'the ID is sent after the order, from the tracking page');
 
     const idUpload = await api('POST', '/verification/id-document', { form: fileForm(png, 'id.png', 'image/png') });
     assert.equal(idUpload.status, 201);
@@ -1324,6 +1324,79 @@ test('identity: ID document once per account, guests verify ID and phone per ord
     for (const caseId of [ordered.body.data.case.id, guestCase.id]) {
       await api('POST', `/cases/${caseId}/cancel`, { token: tokens.admin, body: {} });
     }
+  } finally {
+    await setRules({ require_id: false, require_phone: false });
+  }
+});
+
+test('guest order first, ID afterwards from the tracking link; the place is an address or a map point', { skip }, async () => {
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64'
+  );
+  const setRules = (value) => pool.query("UPDATE app_settings SET value = $1::jsonb WHERE key = 'verification'", [JSON.stringify(value)]);
+  const base = {
+    guest_name: 'Later Id', guest_phone: '0781117700', area_id: ids.area,
+    items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }], recipient_gender: 'MALE', recipient_age_group: 'ADULT',
+  };
+  await setRules({ require_id: true, require_phone: false });
+  try {
+    // The place: neither an address nor a point is refused; a point alone is enough.
+    const noPlace = await api('POST', '/cases/public', { body: base });
+    assert.equal(noPlace.status, 400, JSON.stringify(noPlace.body));
+    const halfPoint = await api('POST', '/cases/public', { body: { ...base, lat: 31.95 } });
+    assert.equal(halfPoint.status, 400);
+    const ordered = await api('POST', '/cases/public', { body: { ...base, lat: 31.9539, lng: 35.9106 } });
+    assert.equal(ordered.status, 201, JSON.stringify(ordered.body));
+    const token = ordered.body.data.tracking_token;
+    const stored = (await pool.query('SELECT id, address, location_lat, guest_id_document_key FROM cases WHERE guest_name = $1', ['Later Id'])).rows[0];
+    assert.equal(stored.address, 'الموقع محدد على الخريطة', 'a point alone is stored with a fixed address text');
+    assert.equal(Number(stored.location_lat), 31.9539);
+    assert.equal(stored.guest_id_document_key, null, 'the order exists without an ID');
+
+    // The tracking page is told the ID is still needed, with nothing personal in the answer.
+    const before = (await api('GET', `/cases/track/${token}`)).body.data;
+    assert.deepEqual(before.identity, { id_required: true, id_uploaded: false, id_accepted: false, id_check: null });
+
+    // Upload from the tracking link.
+    assert.equal((await api('POST', '/cases/track/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/id-document', { form: fileForm(png, 'id.png', 'image/png') })).status, 404);
+    assert.equal((await api('POST', `/cases/track/${token}/id-document`, { form: fileForm(Buffer.from('%PDF-1.4 not a photo'), 'id.pdf', 'application/pdf') })).status, 400,
+      'the ID must be a photo');
+    const sent = await api('POST', `/cases/track/${token}/id-document`, { form: fileForm(png, 'id.png', 'image/png') });
+    assert.equal(sent.status, 201, JSON.stringify(sent.body));
+    assert.equal(sent.body.data.id_uploaded, true);
+    assert.equal(sent.body.data.id_accepted, true, 'no reader in tests: the photo is kept for the team (UNCHECKED)');
+    assert.equal(sent.body.data.id_check.document, null, 'names read from the document never go to the tracking page');
+    const after = (await api('GET', `/cases/track/${token}`)).body.data;
+    assert.equal(after.identity.id_accepted, true);
+    const adminOrder = (await api('GET', `/cases/${stored.id}`, { token: tokens.admin })).body.data;
+    assert.equal((await api('GET', adminOrder.identity.id_document_path, { token: tokens.admin })).status, 200, 'the admin sees the photo');
+    const again = await api('POST', `/cases/track/${token}/id-document`, { form: fileForm(png, 'id.png', 'image/png') });
+    assert.equal(again.status, 409);
+    assert.equal(again.body.code, 'ID_ALREADY_ACCEPTED');
+
+    // A photo the check refused can be replaced, and the refused one is removed.
+    const firstUpload = (await pool.query('SELECT id, file_key FROM id_document_uploads WHERE case_id = $1', [stored.id])).rows;
+    assert.equal(firstUpload.length, 1);
+    await pool.query("UPDATE id_checks SET status = 'FAILED', reasons = '[\"NOT_AN_ID\"]'::jsonb WHERE upload_id = $1", [firstUpload[0].id]);
+    assert.equal((await api('GET', `/cases/track/${token}`)).body.data.identity.id_accepted, false);
+    const help = await api('POST', `/cases/track/${token}/id-check/contact`, { body: { note: 'please look' } });
+    assert.equal(help.status, 201, JSON.stringify(help.body));
+    const retry = await api('POST', `/cases/track/${token}/id-document`, { form: fileForm(png, 'id2.png', 'image/png') });
+    assert.equal(retry.status, 201, JSON.stringify(retry.body));
+    const uploads = (await pool.query('SELECT id FROM id_document_uploads WHERE case_id = $1 ORDER BY created_at', [stored.id])).rows;
+    assert.equal(uploads.length, 2, 'the refused photo stays because the admin was asked to look at it');
+    await pool.query("UPDATE id_checks SET status = 'FAILED' WHERE upload_id = $1", [uploads[1].id]);
+    const third = await api('POST', `/cases/track/${token}/id-document`, { form: fileForm(png, 'id3.png', 'image/png') });
+    assert.equal(third.status, 201, JSON.stringify(third.body));
+    const left = (await pool.query('SELECT id FROM id_document_uploads WHERE case_id = $1', [stored.id])).rows.map((row) => row.id);
+    assert.equal(left.includes(uploads[1].id), false, 'a refused photo nobody asked about is deleted when it is replaced');
+
+    // A cancelled order takes no ID.
+    await api('POST', `/cases/${stored.id}/cancel`, { token: tokens.admin, body: {} });
+    await pool.query("UPDATE id_checks SET status = 'FAILED' WHERE id = (SELECT guest_id_check_id FROM cases WHERE id = $1)", [stored.id]);
+    const cancelled = await api('POST', `/cases/track/${token}/id-document`, { form: fileForm(png, 'id.png', 'image/png') });
+    assert.equal(cancelled.body.code, 'ORDER_CANCELLED');
   } finally {
     await setRules({ require_id: false, require_phone: false });
   }

@@ -1,4 +1,5 @@
 const express = require('express');
+const Joi = require('joi');
 const {
   authenticate,
   guestOrAuthenticated,
@@ -6,9 +7,11 @@ const {
   providerOnly,
   patientOnly,
 } = require('../../middlewares/auth');
-const { apiLimiter, readLimiter, guestRequestLimiter, trackLimiter } = require('../../middlewares/rateLimiter');
+const { apiLimiter, readLimiter, guestRequestLimiter, trackLimiter, idUploadLimiter } = require('../../middlewares/rateLimiter');
 const validate = require('../../middlewares/validate');
 const asyncHandler = require('../../utils/asyncHandler');
+const { AppError } = require('../../middlewares/errorHandler');
+const { uploadCaseFile } = require('../../utils/upload');
 const caseService = require('./case.service');
 const schemas = require('./case.schemas');
 const chatRoutes = require('./case-chat.routes');
@@ -59,6 +62,36 @@ router.get(
   asyncHandler(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     return res.json({ data: await caseService.trackCase(req.params.token) });
+  })
+);
+
+// The guest sends the ID photo after ordering, from the tracking page (the link is the proof of the order).
+router.post(
+  '/track/:token/id-document',
+  trackLimiter,
+  idUploadLimiter,
+  validate(schemas.trackingParams, 'params'),
+  // Before the file is read: unknown link, cancelled order, or an ID that was already received.
+  asyncHandler(async (req, res, next) => {
+    await caseService.assertTrackedIdUploadOpen(req.params.token);
+    return next();
+  }),
+  ...uploadCaseFile,
+  asyncHandler(async (req, res) => {
+    if (!req.file) throw new AppError('A photo of the ID is required', 400, 'NO_FILE');
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(201).json({ data: await caseService.uploadTrackedIdDocument(req.params.token, req.file) });
+  })
+);
+
+router.post(
+  '/track/:token/id-check/contact',
+  guestRequestLimiter,
+  validate(schemas.trackingParams, 'params'),
+  validate(Joi.object({ note: Joi.string().trim().max(500).allow('') })),
+  asyncHandler(async (req, res) => {
+    const result = await caseService.requestTrackedIdHelp(req.params.token, req.body.note);
+    return res.status(result.sent ? 201 : 200).json({ data: result });
   })
 );
 

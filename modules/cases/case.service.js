@@ -421,7 +421,9 @@ async function createCase(user, input) {
       await verification.assertPatientCanOrder(client, patient.id);
     }
 
-    const address = (input.address || '').trim() || patient?.address || null;
+    // The place: what was typed, else the address saved on the account, else (R-040) the shared map point alone.
+    const hasPoint = input.lat !== null && input.lat !== undefined && input.lng !== null && input.lng !== undefined;
+    const address = (input.address || '').trim() || patient?.address || (hasPoint ? t('labels.map_location') : null);
     if (!address) throw new AppError('A visit address is required', 400, 'ADDRESS_REQUIRED');
 
     const catalog = await loadCatalogItems(client, input.items);
@@ -1313,13 +1315,37 @@ async function getTrackingView(caseId) {
       type: appointment.type,
     })),
     invoice: invoice ? { final_amount: invoice.final_amount, payment_status: invoice.payment_status } : null,
+    // Is the ID photo still needed for this order, and what the automatic check said (no names, no file).
+    identity: await verification.guestOrderIdentity(caseRow),
   };
 }
 
-async function trackCase(token) {
+async function trackedCaseId(token) {
   const caseId = await caseRepo.findCaseIdByTrackingHash(hashToken(token));
   if (!caseId) throw notFound();
-  return getTrackingView(caseId);
+  return caseId;
+}
+
+async function trackCase(token) {
+  return getTrackingView(await trackedCaseId(token));
+}
+
+/** Tracking page: can this order still take an ID photo? Throws before any file is read. */
+async function assertTrackedIdUploadOpen(token) {
+  await verification.assertGuestOrderAwaitsId(await trackedCaseId(token));
+}
+
+/** Tracking page: the guest sends the ID photo for an order that already exists. Returns the identity block. */
+async function uploadTrackedIdDocument(token, file) {
+  const caseId = await trackedCaseId(token);
+  const result = await verification.saveGuestOrderIdDocument(caseId, file);
+  events.emitCaseUpdated({ caseId, status: result.case_status, event: 'ID_UPLOADED' });
+  return result.identity;
+}
+
+/** Tracking page: "contact the admin" after the automatic check refused the photo. */
+async function requestTrackedIdHelp(token, note) {
+  return verification.requestGuestOrderIdHelp(await trackedCaseId(token), note);
 }
 
 /**
@@ -1422,6 +1448,9 @@ module.exports = {
   trackCase,
   claimCase,
   lockGuestCaseByTrackingToken,
+  assertTrackedIdUploadOpen,
+  uploadTrackedIdDocument,
+  requestTrackedIdHelp,
   attachGuestCase,
   getProviderRatings,
 };
