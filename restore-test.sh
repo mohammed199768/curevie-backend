@@ -15,7 +15,8 @@ CONF=/etc/curevie-backup.conf
 # shellcheck disable=SC1090
 [ -f "$CONF" ] && . "$CONF"
 SCRATCH=curevie_restore_test
-FILE="${1:-$(ls -1t backups/curevie-*.dump backups/curevie-*.dump.enc 2>/dev/null | head -n 1)}"
+# ls fails when one of the two patterns matches nothing; that is normal, so its status is ignored.
+FILE="${1:-$( (ls -1t backups/curevie-*.dump backups/curevie-*.dump.enc 2>/dev/null || true) | head -n 1)}"
 [ -n "$FILE" ] && [ -f "$FILE" ] || { echo "no backup file found in backups/"; exit 1; }
 echo "==> Testing $FILE"
 
