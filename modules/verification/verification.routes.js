@@ -19,7 +19,7 @@ const express = require('express');
 const Joi = require('joi');
 const pool = require('../../config/db');
 const { authenticate, guestOrAuthenticated, adminOnly, patientOnly } = require('../../middlewares/auth');
-const { apiLimiter, readLimiter, guestRequestLimiter } = require('../../middlewares/rateLimiter');
+const { apiLimiter, idUploadLimiter, readLimiter, guestRequestLimiter } = require('../../middlewares/rateLimiter');
 const validate = require('../../middlewares/validate');
 const { AppError } = require('../../middlewares/errorHandler');
 const asyncHandler = require('../../utils/asyncHandler');
@@ -65,6 +65,12 @@ router.post(
   guestOrAuthenticated,
   patientsAndGuests,
   apiLimiter,
+  idUploadLimiter,
+  // Guests only, and before the file is read: stop when too many unused guest uploads are already waiting.
+  asyncHandler(async (req, res, next) => {
+    if (!req.user) await verification.assertGuestUploadCapacity();
+    return next();
+  }),
   ...uploadCaseFile,
   asyncHandler(async (req, res) => {
     if (!req.file) throw new AppError('A photo of the ID is required', 400, 'NO_FILE');

@@ -31,9 +31,9 @@ echo "==> Backing up uploaded files (images and medical files)..."
 docker compose run --rm --no-deps -T backend tar -czf - -C /app uploads \
   > "backups/uploads-$STAMP.tar.gz"
 
-# Keep the 10 most recent backups of each kind.
-ls -1t backups/curevie-*.dump 2>/dev/null | tail -n +11 | xargs -r rm -f
-ls -1t backups/uploads-*.tar.gz 2>/dev/null | tail -n +11 | xargs -r rm -f
+# Keep the 30 most recent backups of each kind (the nightly backup.sh writes here too and keeps 14 days).
+ls -1t backups/curevie-*.dump* 2>/dev/null | tail -n +31 | xargs -r rm -f
+ls -1t backups/uploads-*.tar.gz* 2>/dev/null | tail -n +31 | xargs -r rm -f
 
 echo "==> Running migrations with the new image (stops here if a migration fails)..."
 docker compose run --rm --no-deps backend node config/initDb.js

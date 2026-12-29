@@ -59,6 +59,13 @@ async function verifyAccessToken(token) {
     decoded.jti ? isTokenBlacklisted(decoded.jti) : false,
     sessionsRevokedAt(decoded.role, decoded.id),
   ]);
+  // The revocation store could not be read (production fails secure and reports "revoked at: never ending").
+  // Still no access, but it is an outage, not the end of the session: clients must not sign the user out.
+  if (revokedAt === Infinity) {
+    const error = new Error('Session check unavailable');
+    error.name = 'SessionCheckUnavailableError';
+    throw error;
+  }
   if (blacklisted || (revokedAt && decoded.iat <= revokedAt)) {
     const error = new Error('Token revoked');
     error.name = 'TokenRevokedError';
@@ -94,6 +101,10 @@ const authenticate = async (req, res, next) => {
     }
     if (err.name === 'TokenRevokedError') {
       return res.status(401).json({ message: 'Token has been revoked. Please log in again.', code: 'TOKEN_REVOKED' });
+    }
+    if (err.name === 'SessionCheckUnavailableError') {
+      res.set('Retry-After', '5');
+      return res.status(503).json({ message: 'Service temporarily unavailable. Please try again.', code: 'SESSION_CHECK_UNAVAILABLE' });
     }
     return res.status(401).json({ message: 'Invalid token', code: 'INVALID_TOKEN' });
   }

@@ -33,27 +33,19 @@ function phoneHint(normalized) {
   return `${local.slice(0, 3)}****${local.slice(-3)}`;
 }
 
-/** The ways a Jordanian mobile may have been typed into a profile, as digits only. */
-function storedPhoneForms(normalized) {
-  const national = normalized.slice(3);
-  return [normalized, `00${normalized}`, `0${national}`, national];
-}
-
 /**
- * Live accounts for a phone. When several share it, the one whose phone was verified wins; still more than
- * one means the number alone cannot say which account is meant.
+ * The live account that proved this phone with a code. A number merely typed into a profile is not proof:
+ * anyone can type someone else's number, and matching on it would hand that person's orders and sign-in to
+ * whoever did. More than one verified account means the number alone cannot say which is meant.
  */
 async function findAccountForPhone(db, normalized) {
   const { rows } = await db.query(
     `SELECT id, phone_verified_number FROM patients
-     WHERE deleted_at IS NULL
-       AND (phone_verified_number = $1 OR regexp_replace(phone, '\\D', '', 'g') = ANY($2::text[]))
+     WHERE deleted_at IS NULL AND phone_verified_number = $1
      ORDER BY created_at`,
-    [normalized, storedPhoneForms(normalized)]
+    [normalized]
   );
   if (rows.length <= 1) return rows[0] || null;
-  const verified = rows.filter((row) => row.phone_verified_number === normalized);
-  if (verified.length === 1) return verified[0];
   throw new AppError('More than one account uses this number. Sign in with your email.', 409, 'MULTIPLE_ACCOUNTS');
 }
 

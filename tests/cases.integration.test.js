@@ -1583,8 +1583,34 @@ test('account from an order: one tap makes a phone account, phone-code sign-in, 
     assert.equal(pw.status, 409);
     assert.equal(pw.body.code, 'NO_PASSWORD');
 
-    // An order whose phone already has an account: a fresh code is required, then it joins that account.
     await setRules({ require_id: false, require_phone: false });
+
+    // An account that only LISTS a number (typed at registration, never proved) is not the account of that
+    // number: the person who proves the phone gets an account of their own, and the lister gains nothing.
+    const lister = await api('POST', '/auth/register', {
+      body: { full_name: 'Phone Lister', email: 'lister@test.io', password: 'Abc<12345', phone: '0795554444' },
+    });
+    assert.equal(lister.status, 201, JSON.stringify(lister.body));
+    const holderToken = await guestOrder({ guest_phone: '0795554444', guest_name: 'Real Holder' });
+    const holderCode = (await api('POST', '/auth/order-account/code', { body: { tracking_token: holderToken } })).body.data.dev_code;
+    const holder = await api('POST', '/auth/order-account', { body: { tracking_token: holderToken, code: holderCode } });
+    assert.equal(holder.status, 201, JSON.stringify(holder.body));
+    assert.equal(holder.body.existing_account, false, 'an unverified number never routes into an existing account');
+    assert.equal(holder.body.user.email, null);
+    assert.notEqual(holder.body.user.id, lister.body.user?.id);
+    const listerSession = await login('lister@test.io', 'Abc<12345', 'PATIENT');
+    const listerCases = await api('GET', '/cases?limit=20', { token: listerSession.token });
+    assert.equal(listerCases.body.data.total, 0, 'the lister sees none of the holder\'s orders');
+    const holderSignIn = await api('POST', '/auth/phone-login', { body: { phone: '0795554444', code: await codeFor('0795554444') } });
+    assert.equal(holderSignIn.status, 200, JSON.stringify(holderSignIn.body));
+    assert.equal(holderSignIn.body.user.id, holder.body.user.id, 'phone sign-in opens the holder\'s account');
+
+    // An order whose phone belongs to an account that PROVED it: a fresh code is required, then it joins that account.
+    const emailPatient = await login('patient@test.io', 'Abc<12345', 'PATIENT');
+    const proved = await api('POST', '/verification/phone/confirm', {
+      token: emailPatient.token, body: { phone: '0790000000', code: await codeFor('0790000000') },
+    });
+    assert.equal(proved.body.data.account_verified, true, JSON.stringify(proved.body));
     const joinToken = await guestOrder({ guest_phone: '079 000 0000' });
     const needsCode = await api('POST', '/auth/order-account', { body: { tracking_token: joinToken } });
     assert.equal(needsCode.status, 403);

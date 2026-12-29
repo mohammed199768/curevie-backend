@@ -101,6 +101,7 @@ async function authenticateSocket(socket, next) {
     socket.user = await verifyAccessToken(token);
     return next();
   } catch (err) {
+    if (err.name === 'SessionCheckUnavailableError') return next(new Error('Service unavailable'));
     return next(new Error(err.name === 'TokenRevokedError' ? 'Token revoked' : 'Invalid token'));
   }
 }

@@ -26,6 +26,13 @@ const MAX_ATTEMPTS = 5;
 const TOKEN_TTL_SECONDS = 30 * 60;
 const TOKEN_AUDIENCE = 'phone-verification';
 const GUEST_ID_TTL_HOURS = 24;
+// An ID photo a guest uploaded and never ordered with is deleted this long after it expired.
+const GUEST_ID_PURGE_AFTER_HOURS = 24;
+// Guest uploads still waiting for an order, across all visitors. Beyond this no new guest upload is taken,
+// so anonymous uploads can never fill the disk whatever addresses they come from.
+const GUEST_ID_PENDING_MAX = Number.parseInt(process.env.GUEST_ID_UPLOADS_PENDING_MAX, 10) > 0
+  ? Number.parseInt(process.env.GUEST_ID_UPLOADS_PENDING_MAX, 10)
+  : 500;
 const JORDAN_MOBILE = /^9627\d{8}$/;
 // The ID must be a photo: the automatic check reads images only.
 const ID_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -210,6 +217,31 @@ async function saveIdDocument(user, file, { guestName } = {}) {
   }
 }
 
+/** Refuses a new guest upload while too many unused ones are waiting (checked before the file is read). */
+async function assertGuestUploadCapacity() {
+  const { rows } = await pool.query(
+    'SELECT COUNT(*)::int AS pending FROM id_document_uploads WHERE used_at IS NULL AND expires_at > NOW()'
+  );
+  if (rows[0].pending >= GUEST_ID_PENDING_MAX) {
+    throw new AppError('Uploads are busy right now. Please try again in a few minutes.', 503, 'UPLOADS_BUSY');
+  }
+}
+
+/**
+ * Deletes guest ID photos that were never used for an order, a day after they expired: the row (its check goes
+ * with it) and the file. Photos attached to an order or to an account are never touched. Returns how many.
+ */
+async function purgeExpiredGuestUploads() {
+  const { rows } = await pool.query(
+    `DELETE FROM id_document_uploads
+     WHERE used_at IS NULL AND case_id IS NULL AND expires_at < NOW() - ($1::int * INTERVAL '1 hour')
+     RETURNING file_key`,
+    [GUEST_ID_PURGE_AFTER_HOURS]
+  );
+  await Promise.all(rows.map((row) => deleteStoredFile(row.file_key).catch(() => {})));
+  return rows.length;
+}
+
 const idNotAccepted = () => new AppError('The ID was not accepted', 403, 'VERIFICATION_REQUIRED',
   { missing: ['id_document'], id_check: 'FAILED' });
 
@@ -294,6 +326,8 @@ module.exports = {
   confirmPhoneCode,
   phoneTokenMatches,
   saveIdDocument,
+  assertGuestUploadCapacity,
+  purgeExpiredGuestUploads,
   patientStatus,
   assertPatientCanOrder,
   applyGuestVerification,

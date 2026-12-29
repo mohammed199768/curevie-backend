@@ -38,6 +38,12 @@ server.listen(PORT, async () => {
     require('./utils/messaging').init().catch((err) => logger.warn('WHATSAPP_INIT_FAILED', { message: err.message }));
     // The voice assistant's knowledge search: catalog index and missing embeddings, in the background.
     require('./modules/assistant/knowledge').warm();
+    // Guest ID photos that were never used for an order are deleted a day after they expire.
+    const purgeGuestIds = () => require('./modules/verification/verification.service').purgeExpiredGuestUploads()
+      .then((removed) => { if (removed) logger.info('Unused guest ID uploads removed', { removed }); })
+      .catch((err) => logger.warn('GUEST_ID_PURGE_FAILED', { message: err.message }));
+    purgeGuestIds();
+    setInterval(purgeGuestIds, 60 * 60 * 1000).unref();
   } catch (err) {
     logger.error('PostgreSQL connection test failed on startup', { message: err.message });
     process.exit(1);

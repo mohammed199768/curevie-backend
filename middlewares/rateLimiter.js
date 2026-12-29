@@ -47,9 +47,17 @@ function createLimiter(opts) {
     if (client) {
       limiter = rateLimit({
         ...rateLimitOpts,
+        // Redis down must not take the API down: the request goes through uncounted until Redis is back.
+        passOnStoreError: true,
         store: new RedisStore({
           prefix: `rl:${prefix}:`,
-          sendCommand: (...args) => client.call(...args),
+          // Always the current connection: the cache module replaces its client after an outage, and a
+          // store tied to the old one would fail every request until the process was restarted.
+          sendCommand: async (...args) => {
+            const live = await getClient();
+            if (!live) throw new Error('Redis unavailable');
+            return live.call(...args);
+          },
         }),
       });
     } else {
@@ -237,6 +245,21 @@ const trackLimiter = createLimiter({
   },
 });
 
+// ID photos are large files: a signed-in patient gets a budget of their own, guests share one per address.
+const idUploadLimiter = createLimiter({
+  prefix: 'id-upload',
+  windowMs: 60 * 60 * 1000,
+  max: isDevelopment ? 300 : 20,
+  keyGenerator: (req) => (req.user?.id ? `user:${req.user.id}` : getIpAddress(req)),
+  message: { message: 'Too many uploads. Please try again later.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: (req, res, next, options) => {
+    onLimitReached(req, res, options);
+    res.status(429).json(options.message);
+  },
+});
+
 const guestRequestLimiter = createLimiter({
   prefix: 'guest',
   windowMs: 60 * 60 * 1000,
@@ -260,6 +283,7 @@ module.exports = {
   logoutLimiter,
   accountActionLimiter,
   apiLimiter,
+  idUploadLimiter,
   readLimiter,
   guestRequestLimiter,
   trackLimiter,
