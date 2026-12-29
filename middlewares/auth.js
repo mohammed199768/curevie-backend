@@ -35,8 +35,26 @@ const generateRefreshToken = (payload) => jwt.sign(
  * Verifies a bearer token and rejects revoked ones: the token itself (logout) or every token of
  * its account issued before an account-wide revocation. Returns the payload or throws.
  */
+const SESSION_ROLES = new Set(['ADMIN', 'PROVIDER', 'PATIENT']);
+
+/** True only for the payload of a session token: an account id, a known role, and no audience. */
+function isSessionPayload(decoded) {
+  return Boolean(decoded)
+    && typeof decoded === 'object'
+    && typeof decoded.id === 'string' && decoded.id.length > 0
+    && SESSION_ROLES.has(decoded.role)
+    && decoded.aud === undefined;
+}
+
 async function verifyAccessToken(token) {
-  const decoded = jwt.verify(token, process.env.JWT_SECRET);
+  const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+  // A valid signature is not enough: other tokens (a phone-verification proof, for one) must never
+  // pass as a session, whatever key they were signed with.
+  if (!isSessionPayload(decoded)) {
+    const error = new Error('Not a session token');
+    error.name = 'JsonWebTokenError';
+    throw error;
+  }
   const [blacklisted, revokedAt] = await Promise.all([
     decoded.jti ? isTokenBlacklisted(decoded.jti) : false,
     sessionsRevokedAt(decoded.role, decoded.id),

@@ -142,7 +142,17 @@ function initSocketServer(httpServer) {
       socket.on('disconnect', () => clearTimeout(timer));
     }
 
-    socket.on('join_room', async (payload = {}) => {
+    // A client can send anything as an event payload (null, a string, an array). Handlers only ever get a
+    // plain object, and an error inside one is logged instead of reaching the process.
+    const onEvent = (event, handler) => socket.on(event, async (payload) => {
+      try {
+        await handler(payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {});
+      } catch (err) {
+        logger.error(`Socket ${event} error`, { message: err.message });
+      }
+    });
+
+    onEvent('join_room', async (payload) => {
       try {
         const chatRepo = getChatRepository();
         const room = await chatRepo.findAccessibleRoom(payload.room_id, user);
@@ -164,11 +174,11 @@ function initSocketServer(httpServer) {
       }
     });
 
-    socket.on('leave_room', (payload = {}) => {
+    onEvent('leave_room', (payload) => {
       if (payload.room_id) socket.leave(`room:${payload.room_id}`);
     });
 
-    socket.on('send_message', async (payload = {}) => {
+    onEvent('send_message', async (payload) => {
       try {
         const content = typeof payload.content === 'string' ? xss(payload.content.trim()) : '';
         if (!content) {
@@ -207,7 +217,7 @@ function initSocketServer(httpServer) {
       }
     });
 
-    socket.on('typing', (payload = {}) => {
+    onEvent('typing', (payload) => {
       const roomName = `room:${payload.room_id}`;
       if (!payload.room_id || !socket.rooms.has(roomName)) return;
       socket.to(roomName).emit('user_typing', { room_id: payload.room_id, user_id: user.id, role: user.role });

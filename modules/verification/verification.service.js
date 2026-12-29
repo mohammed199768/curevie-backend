@@ -30,6 +30,10 @@ const JORDAN_MOBILE = /^9627\d{8}$/;
 // The ID must be a photo: the automatic check reads images only.
 const ID_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
+// Phone proofs are signed with a key of their own, derived from the app secret, so a proof can never be
+// read as a session token and a session token can never be read as a proof.
+const proofKey = () => crypto.createHmac('sha256', process.env.JWT_SECRET).update('curevie:phone-verification-token:v1').digest();
+
 const hashCode = (phone, code) => crypto.createHash('sha256').update(`${phone}:${code}:${process.env.JWT_SECRET}`).digest('hex');
 
 async function requirements() {
@@ -115,7 +119,8 @@ async function confirmPhoneCode(phone, code, user) {
     }
     await client.query('COMMIT');
     return {
-      verification_token: jwt.sign({ phone: normalized }, process.env.JWT_SECRET, {
+      verification_token: jwt.sign({ phone: normalized }, proofKey(), {
+        algorithm: 'HS256',
         expiresIn: TOKEN_TTL_SECONDS,
         audience: TOKEN_AUDIENCE,
       }),
@@ -134,7 +139,7 @@ async function confirmPhoneCode(phone, code, user) {
 function phoneTokenMatches(token, phone) {
   if (!token) return false;
   try {
-    const payload = jwt.verify(token, process.env.JWT_SECRET, { audience: TOKEN_AUDIENCE });
+    const payload = jwt.verify(token, proofKey(), { audience: TOKEN_AUDIENCE, algorithms: ['HS256'] });
     return payload.phone === messaging.normalizePhone(phone);
   } catch (_) {
     return false;

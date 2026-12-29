@@ -719,6 +719,10 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
 }
 
 async function listCases(user, query) {
+  // The repository scopes by role and has no filter for ADMIN: any other value must stop here.
+  if (!['ADMIN', 'PROVIDER', 'PATIENT'].includes(user?.role) || !user.id) {
+    throw new AppError('Access denied', 403, 'FORBIDDEN');
+  }
   const filters = {
     page: query.page,
     limit: query.limit,

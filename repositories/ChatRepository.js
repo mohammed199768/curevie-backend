@@ -92,6 +92,9 @@ class ChatRepository {
     } else if (user.role === 'PROVIDER') {
       params.push(user.id);
       where.push(`cr.provider_id = $${params.length} AND cs.provider_id = $${params.length}`);
+    } else if (user.role !== 'ADMIN') {
+      // Only an admin sees every room; a caller with any other role value sees none.
+      return [];
     }
 
     params.push(user.role === 'ADMIN' ? null : user.id);

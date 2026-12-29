@@ -1,5 +1,5 @@
 const multer = require('multer');
-const FileType = require('file-type');
+const { detectFileType } = require('./file-sniff');
 const { AppError } = require('../middlewares/errorHandler');
 
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
@@ -37,10 +37,10 @@ function createSingleUpload({ fieldName = 'file', maxSizeMB, allowedTypes }) {
     return next(new AppError('File upload failed', 400, 'UPLOAD_ERROR'));
   });
 
-  const verify = async (req, res, next) => {
+  const verify = (req, res, next) => {
     if (!req.file) return next();
     try {
-      const detected = await FileType.fromBuffer(req.file.buffer);
+      const detected = detectFileType(req.file.buffer);
       if (!detected || !allowedTypes.has(detected.mime)) {
         return next(new AppError('File contents do not match an allowed type', 400, 'INVALID_FILE_CONTENTS'));
       }
