@@ -1150,6 +1150,15 @@ test('providers add services: their own kind to them, lab to the partner, the re
       'only providers on the order can add to it');
     assert.equal((await api('POST', `/cases/${caseId}/services`, { token: tokens.patient, body: { items } })).status, 403);
 
+    // A "coming soon" service cannot be added by the provider either, and it refuses the whole request.
+    await api('PUT', `/services/${nursing.body.id}`, { token: tokens.admin, body: { coming_soon: true } });
+    const soon = await api('POST', `/cases/${caseId}/services`, { token: tokens.docArea, body: { items } });
+    assert.equal(soon.status, 400, JSON.stringify(soon.body));
+    assert.equal(soon.body.code, 'ITEM_COMING_SOON');
+    const untouched = (await api('GET', `/cases/${caseId}`, { token: tokens.admin })).body.data;
+    assert.equal(untouched.services.length, 1, 'nothing was added');
+    await api('PUT', `/services/${nursing.body.id}`, { token: tokens.admin, body: { coming_soon: false } });
+
     const added = await api('POST', `/cases/${caseId}/services`, { token: tokens.docArea, body: { items } });
     assert.equal(added.status, 201, JSON.stringify(added.body));
     const adminView = (await api('GET', `/cases/${caseId}`, { token: tokens.admin })).body.data;
@@ -2433,6 +2442,76 @@ test('an admin sets a provider password: only the new one works and the open ses
   assert.equal((await signIn('Third1Password')).status, 200);
   assert.equal((await api('DELETE', `/providers/${made.body.id}`, { token: tokens.admin })).status, 200);
   assert.equal((await api('PUT', path, { token: tokens.admin, body: { password: 'Fourth1Password' } })).status, 404);
+});
+
+test('a "coming soon" service is listed with its flag but cannot be ordered, alone or inside a package', { skip }, async () => {
+  const created = await api('POST', '/services', {
+    token: tokens.admin, body: { name: 'Home physiotherapy', price: 25, service_kind: 'MEDICAL', coming_soon: true },
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const soonId = created.body.id;
+  assert.equal(created.body.coming_soon, true);
+  const bundle = await pool.query("INSERT INTO packages (name, total_cost) VALUES ('Rehab plan', 60) RETURNING id");
+  await pool.query('INSERT INTO package_services (package_id, service_id, display_order) VALUES ($1, $2, 1)', [
+    bundle.rows[0].id, soonId,
+  ]);
+  try {
+    // Visitors still see it, marked.
+    const list = await api('GET', '/services?service_kind=MEDICAL&limit=100');
+    const listed = list.body.data.find((row) => row.id === soonId);
+    assert.ok(listed, 'a coming-soon service stays in the public list');
+    assert.equal(listed.coming_soon, true);
+    assert.equal(list.body.data.find((row) => row.id === ids['Home doctor visit']).coming_soon, false);
+    const one = await api('GET', `/services/${soonId}`);
+    assert.equal(one.body.coming_soon, true);
+
+    const counts = await api('GET', '/services/counts');
+    const medical = counts.body.data.services.filter((row) => row.service_kind === 'MEDICAL');
+    assert.equal(medical.reduce((sum, row) => sum + row.coming_soon, 0), 1, 'counted as shown, and as coming soon');
+    assert.ok(medical.reduce((sum, row) => sum + row.count, 0) >= 2);
+
+    const pkg = await api('GET', `/packages/${bundle.rows[0].id}`);
+    assert.equal(pkg.body.services[0].coming_soon, true, 'a package says which of its services are coming soon');
+
+    // Nobody can order it: the patient, a guest, or through a package that holds it.
+    const before = await pool.query('SELECT COUNT(*)::int AS n FROM cases');
+    const order = await api('POST', '/cases', {
+      token: tokens.patient, body: { area_id: ids.area, items: [{ type: 'SERVICE', id: soonId }] },
+    });
+    assert.equal(order.status, 400, JSON.stringify(order.body));
+    assert.equal(order.body.code, 'ITEM_COMING_SOON');
+    const mixed = await api('POST', '/cases', {
+      token: tokens.patient,
+      body: { area_id: ids.area, items: [{ type: 'SERVICE', id: ids['Home doctor visit'] }, { type: 'SERVICE', id: soonId }] },
+    });
+    assert.equal(mixed.body.code, 'ITEM_COMING_SOON', 'one coming-soon item refuses the whole order');
+    const viaPackage = await api('POST', '/cases', {
+      token: tokens.patient, body: { area_id: ids.area, items: [{ type: 'PACKAGE', id: bundle.rows[0].id }] },
+    });
+    assert.equal(viaPackage.body.code, 'ITEM_COMING_SOON');
+    const guest = await api('POST', '/cases/public', {
+      body: {
+        area_id: ids.area, items: [{ type: 'SERVICE', id: soonId }], guest_name: 'Guest Soon', guest_phone: '0791234567',
+        address: 'Abdoun, street 9', recipient_gender: 'MALE', recipient_age_group: 'ADULT',
+      },
+    });
+    assert.equal(guest.status, 400, JSON.stringify(guest.body));
+    assert.equal(guest.body.code, 'ITEM_COMING_SOON');
+    const after = await pool.query('SELECT COUNT(*)::int AS n FROM cases');
+    assert.equal(after.rows[0].n, before.rows[0].n, 'no order was created');
+
+    // The admin opens it: the same service can now be ordered.
+    const opened = await api('PUT', `/services/${soonId}`, { token: tokens.admin, body: { coming_soon: false } });
+    assert.equal(opened.status, 200, JSON.stringify(opened.body));
+    assert.equal(opened.body.coming_soon, false);
+    const ok = await api('POST', '/cases', {
+      token: tokens.patient, body: { area_id: ids.area, items: [{ type: 'SERVICE', id: soonId }] },
+    });
+    assert.equal(ok.status, 201, JSON.stringify(ok.body));
+  } finally {
+    await pool.query('UPDATE packages SET is_active = FALSE WHERE id = $1', [bundle.rows[0].id]);
+    await api('DELETE', `/services/${soonId}`, { token: tokens.admin });
+  }
 });
 
 test('deleting a patient is a soft delete that keeps their cases', { skip }, async () => {

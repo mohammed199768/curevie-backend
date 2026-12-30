@@ -198,6 +198,7 @@ const createServiceSchema = withProviderShare(Joi.object({
   is_vip_exclusive: Joi.boolean().default(false),
   is_popular: Joi.boolean().default(false),
   requires_fasting: Joi.boolean().default(false),
+  coming_soon: Joi.boolean().default(false),
   ...providerShareFields,
 }));
 
@@ -215,6 +216,7 @@ const updateServiceSchema = withProviderShare(Joi.object({
   is_active: Joi.boolean(),
   is_popular: Joi.boolean(),
   requires_fasting: Joi.boolean(),
+  coming_soon: Joi.boolean(),
   ...providerShareFields,
 }).min(1));
 

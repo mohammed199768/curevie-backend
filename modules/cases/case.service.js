@@ -433,6 +433,7 @@ async function createCase(user, input) {
       const row = catalog.get(`${item.type}:${item.id}`);
       if (!row || row.system_key) throw new AppError(`Item ${item.type} ${item.id} was not found`, 400, 'ITEM_NOT_FOUND');
       if (!row.is_active) throw new AppError(`"${row.item_name}" is not available`, 400, 'ITEM_INACTIVE');
+      if (row.coming_soon) throw new AppError(`"${row.item_name}" is coming soon`, 400, 'ITEM_COMING_SOON');
       if (row.is_vip_exclusive && !patient?.is_vip) {
         throw new AppError(`"${row.item_name}" is available to VIP members only`, 403, 'VIP_ONLY');
       }
@@ -661,6 +662,7 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
       const row = catalog.get(`${item.type}:${item.id}`);
       if (!row || row.system_key) throw new AppError(`Item ${item.type} ${item.id} was not found`, 400, 'ITEM_NOT_FOUND');
       if (!row.is_active) throw new AppError(`"${row.item_name}" is not available`, 400, 'ITEM_INACTIVE');
+      if (row.coming_soon) throw new AppError(`"${row.item_name}" is coming soon`, 400, 'ITEM_COMING_SOON');
       if (row.is_vip_exclusive && !patient?.is_vip) {
         throw new AppError(`"${row.item_name}" is available to VIP members only`, 403, 'VIP_ONLY');
       }

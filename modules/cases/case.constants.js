@@ -6,12 +6,15 @@ const ITEM_TYPES = ['SERVICE', 'PACKAGE'];
 const ITEM_CATALOG = {
   SERVICE: {
     column: 'service_id',
-    sql: `SELECT id, name AS item_name, price, is_active, is_vip_exclusive, service_kind AS kind, system_key
+    sql: `SELECT id, name AS item_name, price, is_active, is_vip_exclusive, service_kind AS kind, system_key, coming_soon
           FROM services WHERE id = ANY($1::uuid[])`,
   },
   PACKAGE: {
     column: 'package_id',
-    sql: `SELECT id, name AS item_name, total_cost AS price, is_active, is_vip_exclusive, 'PACKAGE' AS kind
+    // A package that holds a "coming soon" service cannot be ordered either.
+    sql: `SELECT id, name AS item_name, total_cost AS price, is_active, is_vip_exclusive, 'PACKAGE' AS kind,
+                 EXISTS (SELECT 1 FROM package_services soon_ps JOIN services soon_s ON soon_s.id = soon_ps.service_id
+                          WHERE soon_ps.package_id = packages.id AND soon_s.coming_soon) AS coming_soon
           FROM packages WHERE id = ANY($1::uuid[])`,
   },
 };

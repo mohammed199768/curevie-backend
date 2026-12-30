@@ -80,7 +80,7 @@ const queryCache = new Map();
 const hash = (text) => crypto.createHash('sha1').update(text).digest('hex').slice(0, 16);
 
 function makeDoc({ key, type, id, kind, name, nameAr, nameEn, category, description, price, vip, fasting, extra,
-  servicesCount, isLab }) {
+  servicesCount, isLab, comingSoon }) {
   const fields = {
     name: arabic.words(`${nameAr || ''} ${nameEn || ''} ${name || ''}`),
     category: arabic.words(`${category || ''} ${KIND_WORDS[kind] || ''}`),
@@ -88,7 +88,7 @@ function makeDoc({ key, type, id, kind, name, nameAr, nameEn, category, descript
   };
   const text = [nameAr || name, nameEn, category, description, extra].filter(Boolean).join(' — ');
   return { key, type, id, kind, name_ar: nameAr || name, name_en: nameEn || name, category, description, price, vip,
-    fasting, services_count: servicesCount, is_lab: isLab, fields, terms: new Set([...fields.name, ...fields.category, ...fields.body]), text, textHash: hash(text) };
+    fasting, services_count: servicesCount, is_lab: isLab, coming_soon: Boolean(comingSoon), fields, terms: new Set([...fields.name, ...fields.category, ...fields.body]), text, textHash: hash(text) };
 }
 
 async function signature() {
@@ -105,7 +105,7 @@ async function loadDocs() {
   const [services, packages] = await Promise.all([
     pool.query(`
       SELECT s.id, s.name, s.name_ar, s.name_en, s.description_ar, s.description_en, s.price, s.service_kind AS kind,
-             s.is_vip_exclusive, s.requires_fasting, c.name_ar AS category_ar, c.name_en AS category_en
+             s.is_vip_exclusive, s.requires_fasting, s.coming_soon, c.name_ar AS category_ar, c.name_en AS category_en
         FROM services s LEFT JOIN service_categories c ON c.id = s.category_id
        WHERE s.is_active = TRUE AND s.system_key IS NULL`),
     pool.query(`
@@ -113,6 +113,7 @@ async function loadDocs() {
              p.is_vip_exclusive, COUNT(s.id)::int AS services_count,
              -- A lab package (all its services are lab tests): its price includes the home sample visit.
              (COUNT(s.id) > 0 AND BOOL_AND(s.service_kind = 'LAB')) AS is_lab,
+             COALESCE(BOOL_OR(s.coming_soon), FALSE) AS coming_soon,
              string_agg(COALESCE(s.name_ar, s.name), '، ' ORDER BY ps.display_order) AS included
         FROM packages p
         LEFT JOIN package_services ps ON ps.package_id = p.id
@@ -124,12 +125,12 @@ async function loadDocs() {
     ...services.rows.map((r) => makeDoc({ key: `S:${r.id}`, type: 'SERVICE', id: r.id, kind: r.kind, name: r.name,
       nameAr: r.name_ar, nameEn: r.name_en, category: [r.category_ar, r.category_en].filter(Boolean).join(' / '),
       description: [r.description_ar, r.description_en].filter(Boolean).join(' '), price: Number(r.price),
-      vip: r.is_vip_exclusive, fasting: r.requires_fasting })),
+      vip: r.is_vip_exclusive, fasting: r.requires_fasting, comingSoon: r.coming_soon })),
     ...packages.rows.map((r) => makeDoc({ key: `P:${r.id}`, type: 'PACKAGE', id: r.id, kind: 'PACKAGE', name: r.name,
       nameAr: r.name_ar, nameEn: r.name_en, category: 'باقة فحوصات',
       description: [r.description_ar, r.description_en].filter(Boolean).join(' '),
       extra: r.included ? `تشمل: ${r.included}` : '', price: Number(r.price), vip: r.is_vip_exclusive,
-      servicesCount: r.services_count, isLab: r.is_lab })),
+      servicesCount: r.services_count, isLab: r.is_lab, comingSoon: r.coming_soon })),
     ...FACTS.map((f) => makeDoc({ key: `F:${f.key}`, type: 'FACT', id: f.key, kind: 'FACT', name: f.title,
       nameAr: f.title, description: f.text })),
   ];
@@ -341,16 +342,19 @@ async function search(query, { types = ['SERVICE', 'PACKAGE'], kinds = null, lim
 /** A short plain map of the whole offer for the prompt: every non-lab service by kind, packages, lab categories. */
 async function overview() {
   const { docs } = await index();
-  const byKind = (kind) => docs.filter((d) => d.type === 'SERVICE' && d.kind === kind && !d.vip).map((d) => d.name_ar);
-  const labCategories = [...new Set(docs.filter((d) => d.kind === 'LAB' && d.category)
+  const orderable = docs.filter((d) => !d.vip && !d.coming_soon);
+  const byKind = (kind) => orderable.filter((d) => d.type === 'SERVICE' && d.kind === kind).map((d) => d.name_ar);
+  const comingSoon = docs.filter((d) => d.coming_soon && !d.vip).map((d) => d.name_ar);
+  const labCategories = [...new Set(orderable.filter((d) => d.kind === 'LAB' && d.category)
     .map((d) => d.category.split(' / ')[0]))];
-  const packages = docs.filter((d) => d.type === 'PACKAGE' && !d.vip).map((d) => d.name_ar);
+  const packages = orderable.filter((d) => d.type === 'PACKAGE').map((d) => d.name_ar);
   return [
     `Nursing: ${byKind('NURSING').join('؛ ')}.`,
     `Doctor visits and therapy: ${byKind('MEDICAL').join('؛ ')}.`,
     `Radiology and heart tests at home: ${byKind('RADIOLOGY').join('؛ ')}.`,
     `Lab test packages: ${packages.join('؛ ')}.`,
     `About ${byKind('LAB').length} single lab tests, in these groups: ${labCategories.join('؛ ')}.`,
+    ...(comingSoon.length ? [`Coming soon, cannot be ordered yet: ${comingSoon.join('؛ ')}.`] : []),
   ].join('\n');
 }
 

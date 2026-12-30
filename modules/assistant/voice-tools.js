@@ -86,7 +86,7 @@ async function quote(draft, patient, labFee) {
   const discount = patient?.is_vip ? Math.min(Math.max(Number(patient.vip_discount) || 0, 0), 100) : 0;
   const priced = items.map((item) => {
     const row = lines.find((line) => line.type === item.type && line.id === item.id);
-    if (!row || row.system_key || !row.is_active) return { item, unavailable: true, name: row?.item_name || '' };
+    if (!row || row.system_key || !row.is_active || row.coming_soon) return { item, unavailable: true, name: row?.item_name || '' };
     if (row.is_vip_exclusive && !patient?.is_vip) return { item, unavailable: true, name: row.item_name };
     return { item, row, price: money((Number(row.price) * (100 - discount)) / 100) };
   });
@@ -225,6 +225,15 @@ const handlers = {
     // Best first; each result gets a ref (S# for a service, P# for a package) the model passes to update_order.
     let next = draft;
     const results = rows.map((row) => {
+      // Shown on the site but not orderable yet: no ref, so it can never be added to an order.
+      if (row.coming_soon) {
+        return {
+          name: localizedName({ name_ar: row.name_ar, name_en: row.name_en }, language),
+          kind: row.kind,
+          coming_soon: true,
+          note: 'Not available yet. Say it is coming soon and offer what is available now; never add it to an order.',
+        };
+      }
       const added = addRefs(next, row.type === 'SERVICE' ? 'S' : 'P', [row], (r) => ({ type: r.type, id: r.id }));
       next = added.draft;
       const [nameAr, nameEn] = [row.name_ar, row.name_en];
@@ -295,7 +304,7 @@ const handlers = {
       return { ...ok({ kind: 'AREA', name }), page: { area: { id: target.id, name } } };
     }
     const row = (await knowledge.index()).byKey.get(`${target.type === 'SERVICE' ? 'S' : 'P'}:${target.id}`);
-    if (!row || (row.vip && !patient?.is_vip)) return fail('NOT_AVAILABLE', 'This is not available. Search again and offer another.');
+    if (!row || row.coming_soon || (row.vip && !patient?.is_vip)) return fail('NOT_AVAILABLE', 'This is not available. Search again and offer another.');
     const name = localizedName({ name_ar: row.name_ar, name_en: row.name_en }, language);
     const entry = target.type === 'SERVICE'
       ? { type: 'service', id: row.id, name, price: row.price, service_kind: row.kind, requires_fasting: Boolean(row.fasting) }

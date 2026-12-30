@@ -168,16 +168,16 @@ class ServiceRepository extends BaseRepository {
   async createService(
     {
       name, name_ar, name_en, description, description_ar, description_en, price, service_kind, category_id,
-      is_vip_exclusive, provider_share_type, provider_share_value, is_popular, requires_fasting,
+      is_vip_exclusive, provider_share_type, provider_share_value, is_popular, requires_fasting, coming_soon,
     },
     db = null
   ) {
     return this._queryOne(
       `INSERT INTO services (
         name, name_ar, name_en, description, description_ar, description_en, price, service_kind, category_id,
-        is_vip_exclusive, provider_share_type, provider_share_value, is_popular, requires_fasting
+        is_vip_exclusive, provider_share_type, provider_share_value, is_popular, requires_fasting, coming_soon
       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14) RETURNING *`,
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
       [
         name,
         name_ar || null,
@@ -193,6 +193,7 @@ class ServiceRepository extends BaseRepository {
         provider_share_value ?? null,
         Boolean(is_popular),
         Boolean(requires_fasting),
+        Boolean(coming_soon),
       ],
       db
     );
@@ -204,7 +205,7 @@ class ServiceRepository extends BaseRepository {
               s.price, s.service_kind, s.category_id,
               s.is_vip_exclusive, s.is_active, s.image_url, s.created_at, s.updated_at,
               s.provider_share_type, s.provider_share_value,
-              s.sort_order, s.is_popular, s.requires_fasting, s.source_name, s.system_key,
+              s.sort_order, s.is_popular, s.requires_fasting, s.coming_soon, s.source_name, s.system_key,
               c.name AS category_name, c.description AS category_description,
               c.name_ar AS category_name_ar, c.name_en AS category_name_en
        FROM services s LEFT JOIN service_categories c ON s.category_id = c.id
@@ -233,6 +234,7 @@ class ServiceRepository extends BaseRepository {
         'provider_share_value',
         'is_popular',
         'requires_fasting',
+        'coming_soon',
       ],
       db
     );
@@ -245,11 +247,15 @@ class ServiceRepository extends BaseRepository {
     );
   }
 
-  /** What a public visitor can order: active, non-VIP services grouped by kind and category, plus packages. */
+  /**
+   * What a public visitor sees: active, non-VIP services grouped by kind and category, plus packages.
+   * `coming_soon` = how many of the group's services are shown but cannot be ordered yet.
+   */
   async countPublicCatalog(db = null) {
     const [services, packages] = await Promise.all([
       this._query(
-        `SELECT service_kind, category_id, COUNT(*)::int AS count
+        `SELECT service_kind, category_id, COUNT(*)::int AS count,
+                COUNT(*) FILTER (WHERE coming_soon)::int AS coming_soon
          FROM services
          WHERE is_active = TRUE AND is_vip_exclusive = FALSE AND system_key IS NULL
          GROUP BY service_kind, category_id`,
