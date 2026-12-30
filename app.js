@@ -79,6 +79,8 @@ app.use('/api/v1/assistant', require('./modules/assistant/voice.routes'));
 app.use('/api/v1/assistant', require('./modules/assistant/assistant.routes'));
 app.use('/api/v1/analytics', require('./modules/analytics/analytics.routes'));
 app.use('/api/v1/contact', require('./modules/contact/contact.routes'));
+app.use('/api/v1/health-articles', require('./modules/health-library/article.routes'));
+app.use('/api/v1/visibility', require('./modules/visibility/visibility.routes'));
 app.use('/api/v1/notifications', require('./modules/notifications/notification.routes'));
 app.use('/api/v1/reports', require('./modules/reports/report.routes'));
 app.use('/api/v1/integrations/hiring', require('./modules/integrations/hiring.routes'));

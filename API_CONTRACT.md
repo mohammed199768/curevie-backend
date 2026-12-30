@@ -583,6 +583,21 @@ Audio runs on the self-hosted LiveKit (`wss://api.curevie.net`, see architecture
   - `/end` body `{ reason, failed?, transcript?: [{ role: user|assistant, text, at? }] }` -> `{ data: { ended } }`.
     Transcripts are cleared after 30 days; the phone and ID tokens are removed from the draft at the end.
 
+## 6g. Health library and search visibility (2026-12-30, R-048)
+
+Public:
+- `GET /health-articles` → `{ data: [...] }`, `GET /health-articles/:slug` → `{ data }` or 404. Approved copies only.
+
+Admin:
+- `GET /health-articles/admin`, `GET /health-articles/admin/:id`, `POST /health-articles/admin`, `PUT /health-articles/admin/:id` (draft only).
+- `POST /health-articles/admin/:id/publish` `{ reviewer_name, reviewer_title, reviewed_on, review_due_on, reviewer_confirmed: true, updated_at }`.
+- `POST /health-articles/admin/:id/withdraw`.
+- `GET|POST /visibility/questions`, `PATCH /visibility/questions/:id` `{ is_active }`.
+- `GET /visibility/checks?days=`, `POST /visibility/checks` `{ checks: [...] }` (all or nothing), `DELETE /visibility/checks/:id`.
+- `GET /visibility/report?days=`, `POST /visibility/site-check`.
+
+Errors: `SLUG_TAKEN`, `ARTICLE_INCOMPLETE`, `ARTICLE_CHANGED`, `NOT_PUBLISHED`, `QUESTION_EXISTS`, `UNKNOWN_QUESTION`, `SITE_UNREACHABLE`.
+
 ## 7. Real-time (socket.io)
 
 Connect to the API origin (`https://api.curevie.net`, path `/socket.io`) with `auth: { token: <access token> }`.

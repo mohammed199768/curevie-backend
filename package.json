@@ -9,8 +9,8 @@
     "db:init": "node config/initDb.js",
     "db:migrate": "node config/runMigrations.js",
     "test": "node --test",
-    "test:unit": "node --test tests/unit.test.js tests/sessions.unit.test.js tests/whatsapp.unit.test.js tests/idcheck.unit.test.js tests/push.unit.test.js tests/assistant.unit.test.js tests/voice.unit.test.js",
-    "test:integration": "node --test tests/cases.integration.test.js",
+    "test:unit": "node --test tests/unit.test.js tests/sessions.unit.test.js tests/whatsapp.unit.test.js tests/idcheck.unit.test.js tests/push.unit.test.js tests/assistant.unit.test.js tests/voice.unit.test.js tests/visibility.unit.test.js",
+    "test:integration": "node --test --test-concurrency=1 tests/cases.integration.test.js tests/visibility.integration.test.js",
     "db:seed:dev": "node config/seeds/dev_seed.js",
     "db:seed:catalog": "node config/seeds/catalog_seed.js",
     "db:seed:lab": "node config/seeds/lab_catalog_seed.js"
