@@ -1121,7 +1121,8 @@ test('lab results reach the patient as soon as the lab uploads them', { skip }, 
   assert.equal(download.status, 200);
 });
 
-test('providers add services: their own kind to them, lab to the partner, the rest to the admin', { skip }, async () => {
+test('doctor adds medical and nursing work to self and routes lab to partner', { skip }, async (t) => {
+  const notify = t.mock.method(require('../modules/cases/case.events'), 'servicesAddedByProvider', () => {});
   const setting = (key, body) => api('PUT', `/settings/${key}`, { token: tokens.admin, body });
   await setting('routing.partners', { lab_provider_id: ids['lab@test.io'], radiology_provider_id: null });
   await setting('lab.home_visit_fee', { amount: 5 });
@@ -1169,7 +1170,13 @@ test('providers add services: their own kind to them, lab to the partner, the re
     const fee = lines.find((line) => line.service_system_key === 'lab_home_visit');
     assert.deepEqual([visit.status, visit.provider_id], ['ACCEPTED', ids['doc.area@test.io']], 'own kind: assigned to the doctor');
     assert.deepEqual([lab.status, lab.provider_id], ['ASSIGNED', ids['lab@test.io']], 'lab test: to the partner lab');
-    assert.deepEqual([care.status, care.provider_id], ['PENDING', null], 'nursing: waits for the admin');
+    assert.deepEqual([care.status, care.provider_id], ['ACCEPTED', ids['doc.area@test.io']]);
+    assert.equal(notify.mock.calls.at(-1).arguments[0].waitingForAdmin, false);
+    assert.deepEqual(added.body.data.added_service_routes, [
+      { item_id: visit.service_id, destination: 'SELF' },
+      { item_id: lab.service_id, destination: 'PARTNER' },
+      { item_id: care.service_id, destination: 'SELF' },
+    ]);
     assert.equal(fee.provider_id, ids['lab@test.io']);
     const expected = before + Number(visit.bundle_price) + Number(lab.bundle_price) + Number(care.bundle_price) + 5;
     assert.equal(Number(adminView.invoice.final_amount), Number(expected.toFixed(3)), 'the invoice follows, no approval step');
@@ -1180,6 +1187,92 @@ test('providers add services: their own kind to them, lab to the partner, the re
     await api('DELETE', `/services/${nursing.body.id}`, { token: tokens.admin });
     await setting('routing.partners', { lab_provider_id: null, radiology_provider_id: null });
     await setting('lab.home_visit_fee', { amount: 0 });
+  }
+});
+
+test('nurse additions keep the same invoice, respect partner settings and leave previous referrals alone', { skip }, async (t) => {
+  const notify = t.mock.method(require('../modules/cases/case.events'), 'servicesAddedByProvider', () => {});
+  const admin = tokens.admin;
+  const { rows: [nurse, radio] } = await pool.query(
+    `INSERT INTO service_providers (full_name, email, password, type) VALUES
+      ('Routing Nurse','routing.nurse@test.io',$1,'NURSE'),
+      ('Routing Imaging','routing.radio@test.io',$1,'RADIOLOGY_TECH') RETURNING id,email`,
+    [await require('bcryptjs').hash('Passw0rd!', 4)]
+  );
+  const token = (await login(nurse.email, 'Passw0rd!', 'PROVIDER')).token;
+  const makeService = async (name, service_kind) => (await api('POST', '/services', {
+    token: admin, body: { name, price: 10, service_kind },
+  })).body.id;
+  const care = await makeService('Nursing follow-up', 'NURSING');
+  const scan = await makeService('Imaging follow-up', 'RADIOLOGY');
+  const visit = ids['Home doctor visit'];
+  const items = (...values) => values.map((id) => ({ type: 'SERVICE', id }));
+  const settings = async (lab_provider_id, radiology_provider_id) => {
+    const res = await api('PUT', '/settings/routing.partners', { token: admin, body: { lab_provider_id, radiology_provider_id } });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+  };
+  const order = await api('POST', '/cases', { token: tokens.patient, body: {
+    area_id: ids.area, items: items(care), recipient_gender: 'MALE', recipient_age_group: 'ADULT',
+  } });
+  const original = order.body.data.services[0];
+  const path = `/cases/${order.body.data.case.id}`;
+  const read = async () => (await api('GET', path, { token: admin })).body.data;
+  const add = async (...values) => {
+    const res = await api('POST', path + '/services', { token, body: { items: items(...values) } });
+    assert.equal(res.status, 201, JSON.stringify(res.body));
+    return res.body.data.added_service_routes.map((route) => route.destination);
+  };
+  try {
+    await settings(null, null);
+    await api('POST', path + '/assign-team', { token: admin, body: {
+      assignments: [{ case_service_id: original.id, provider_id: nurse.id }],
+    } });
+    await api('PUT', path + '/services/' + original.id + '/accept', { token });
+    const before = await read();
+    assert.deepEqual(await add(care, visit, ids.labTest, scan), ['SELF', 'ADMIN', 'ADMIN', 'ADMIN']);
+    assert.equal(notify.mock.calls.at(-1).arguments[0].waitingForAdmin, true);
+    const first = await read();
+    assert.equal(first.invoice.id, before.invoice.id);
+    assert.equal(first.services.length, 5);
+    const pending = first.services.filter((line) => line.service_id !== care);
+    assert.equal(pending.length, 3);
+    for (const line of pending) assert.deepEqual([line.status, line.provider_id], ['PENDING', null]);
+    for (const line of first.services.filter((line) => line.service_id === care)) {
+      assert.deepEqual([line.status, line.provider_id], ['ACCEPTED', nurse.id]);
+    }
+    const addedTotal = first.services.filter((line) => line.id !== original.id)
+      .reduce((total, line) => total + Number(line.bundle_price), 0);
+    assert.equal(Number(first.invoice.final_amount), Number((Number(before.invoice.final_amount) + addedTotal).toFixed(3)));
+
+    await settings(ids['lab@test.io'], radio.id);
+    assert.deepEqual(await add(ids.labTest, scan), ['PARTNER', 'PARTNER']);
+    assert.equal(notify.mock.calls.at(-1).arguments[0].waitingForAdmin, false);
+    const second = await read();
+    const newLines = second.services.filter((line) => !first.services.some((old) => old.id === line.id));
+    assert.equal(newLines.length, 2);
+    for (const line of newLines) {
+      assert.equal(line.status, 'ASSIGNED');
+      assert.equal(line.provider_id, line.service_id === scan ? radio.id : ids['lab@test.io']);
+    }
+    const assignedScan = newLines.find((line) => line.service_id === scan);
+    const rejected = await api('PUT', path + '/services/' + assignedScan.id + '/reject', {
+      token: (await login(radio.email, 'Passw0rd!', 'PROVIDER')).token, body: { reason: 'Unavailable' },
+    });
+    assert.equal(rejected.status, 200);
+    await pool.query('UPDATE service_providers SET is_active = false WHERE id = $1', [radio.id]);
+    assert.deepEqual(await add(scan), ['ADMIN']);
+    await pool.query('UPDATE service_providers SET is_active = true WHERE id = $1', [radio.id]);
+    assert.deepEqual(await add(care), ['SELF']);
+    const last = await read();
+    for (const old of [...pending, assignedScan]) {
+      const line = last.services.find((row) => row.id === old.id);
+      assert.deepEqual([line.status, line.provider_id], ['PENDING', null]);
+    }
+  } finally {
+    await settings(null, null);
+    await api('POST', path + '/cancel', { token: admin, body: {} });
+    for (const id of [care, scan]) await api('DELETE', '/services/' + id, { token: admin });
+    await pool.query('UPDATE service_providers SET is_active = false WHERE id = ANY($1)', [[nurse.id, radio.id]]);
   }
 });
 

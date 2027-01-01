@@ -554,11 +554,9 @@ async function findSystemService(client, systemKey) {
  * Returns the partner assignments made, for notifications after commit.
  * @param {{ id: string, patient_id: string|null }} caseRow
  */
-async function applyPartnerRules(client, caseRow) {
-  const [partners, feeSetting] = await Promise.all([
-    settingsRepo.get('routing.partners'),
-    settingsRepo.get('lab.home_visit_fee'),
-  ]);
+async function applyPartnerRules(client, caseRow, newLineIds = null) {
+  const partners = await settingsRepo.get('routing.partners', client);
+  const feeSetting = await settingsRepo.get('lab.home_visit_fee', client);
 
   let lines = await caseRepo.findServicesByCase(caseRow.id, client);
   const active = lines.filter((line) => line.status !== SERVICE_STATUS.CANCELLED);
@@ -569,10 +567,11 @@ async function applyPartnerRules(client, caseRow) {
   const needsFee = labLines.length > 0 && !labLines.some((line) => line.item_type === 'PACKAGE');
   const feeAmount = toMoney(feeSetting?.amount ?? 5);
 
+  let newFeeId;
   if (needsFee && !feeLines.length && feeAmount > 0) {
     const feeService = await findSystemService(client, SYSTEM_SERVICES.LAB_HOME_VISIT);
     // The visit fee is charged in full: no VIP discount.
-    await caseRepo.insertCaseService({
+    const fee = await caseRepo.insertCaseService({
       case_id: caseRow.id,
       item_type: 'SERVICE',
       service_id: feeService.id,
@@ -580,6 +579,7 @@ async function applyPartnerRules(client, caseRow) {
       original_price: feeAmount,
       bundle_price: feeAmount,
     }, client);
+    newFeeId = fee.id;
     lines = await caseRepo.findServicesByCase(caseRow.id, client);
   } else if (!needsFee) {
     for (const fee of feeLines.filter((line) => [SERVICE_STATUS.PENDING, SERVICE_STATUS.ASSIGNED,
@@ -591,6 +591,9 @@ async function applyPartnerRules(client, caseRow) {
   const assignments = [];
   const partnerCache = new Map();
   for (const line of lines) {
+    // An addition must not resend older referrals, including work a partner declined.
+    if (newLineIds && !newLineIds.has(line.id) && line.id !== newFeeId) continue;
+    if (!needsFee && line.service_system_key === SYSTEM_SERVICES.LAB_HOME_VISIT) continue;
     const settingKey = PARTNER_SETTING_KEYS[line.service_kind];
     const partnerId = settingKey && partners?.[settingKey];
     if (!partnerId || line.status !== SERVICE_STATUS.PENDING || line.provider_id) continue;
@@ -626,12 +629,9 @@ function notifyPartnerAssignments(caseId, patientId, patientName, assignments) {
 // Providers adding services to their order
 // =====================================================================
 
-// The kind of work each provider type does itself ("nursing does nursing things").
-const OWN_KIND_BY_PROVIDER_TYPE = { DOCTOR: 'MEDICAL', NURSE: 'NURSING', LAB_TECH: 'LAB', RADIOLOGY_TECH: 'RADIOLOGY' };
-
 /**
- * A provider working on an order adds services to it. Items of the provider's own kind are assigned
- * to them (ACCEPTED); lab / radiology items go to the partner account when one is set; anything else
+ * Doctors accept their medical and nursing additions, nurses accept their nursing additions.
+ * Lab / radiology items go to the partner account when one is set; anything else
  * waits for the admin to assign. No patient approval (owner's rule); the invoice follows.
  */
 async function addServicesByProvider(caseId, provider, { items, notes }) {
@@ -655,7 +655,6 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
     }
     const discountPercent = patient?.is_vip ? Math.min(Math.max(Number(patient.vip_discount) || 0, 0), 100) : 0;
     const catalog = await loadCatalogItems(client, items);
-    const ownKind = OWN_KIND_BY_PROVIDER_TYPE[me.type];
 
     const added = [];
     for (const item of items) {
@@ -677,7 +676,9 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
         notes: item.notes || notes || null,
       }, client);
 
-      const selfAssigned = item.type === 'SERVICE' && row.kind === ownKind && !PARTNER_SETTING_KEYS[row.kind];
+      // Restrict self-assignment even if a provider can be selected manually for lab or imaging.
+      const selfAssigned = item.type === 'SERVICE' && ['MEDICAL', 'NURSING'].includes(row.kind)
+        && PROVIDER_TYPES_BY_KIND[row.kind].includes(me.type);
       if (selfAssigned) {
         await caseRepo.updateServiceStatus(line.id, { status: SERVICE_STATUS.ASSIGNED, provider_id: me.id }, client);
         await caseRepo.updateServiceStatus(line.id, { status: SERVICE_STATUS.ACCEPTED }, client);
@@ -693,10 +694,10 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
         event_type: 'SERVICE_ADDED_BY_PROVIDER',
         notes: `${me.full_name} -> ${row.item_name}${selfAssigned ? ' (self)' : ''}`,
       }, client);
-      added.push({ id: line.id, itemName: row.item_name, selfAssigned });
+      added.push({ id: line.id, itemId: item.id, itemName: row.item_name, selfAssigned });
     }
 
-    const partnerAssignments = await applyPartnerRules(client, caseRow);
+    const partnerAssignments = await applyPartnerRules(client, caseRow, new Set(added.map((line) => line.id)));
     const status = await syncCaseStatus(client, caseRow, provider);
     await recomputeInvoice(client, caseId, status);
     const detail = await caseRepo.findCaseById(caseId, client);
@@ -704,12 +705,18 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
   });
 
   const { caseRow, me, added, partnerAssignments, status, patientName } = result;
+  const sentToPartner = new Set(partnerAssignments.map((assignment) => assignment.caseServiceId));
+  // Non-leads cannot see other providers' lines. Return only the outcome of their own additions.
+  const routes = added.map((line) => ({
+    item_id: line.itemId,
+    destination: line.selfAssigned ? 'SELF' : sentToPartner.has(line.id) ? 'PARTNER' : 'ADMIN',
+  }));
   events.servicesAddedByProvider({
     caseId,
     patientId: caseRow.patient_id,
     providerName: me.full_name,
     itemNames: added.map((line) => line.itemName),
-    waitingForAdmin: added.some((line) => !line.selfAssigned),
+    waitingForAdmin: routes.some((route) => route.destination === 'ADMIN'),
   });
   notifyPartnerAssignments(caseId, caseRow.patient_id, patientName, partnerAssignments);
   events.emitCaseUpdated({
@@ -719,7 +726,8 @@ async function addServicesByProvider(caseId, provider, { items, notes }) {
     providerIds: [me.id, ...partnerAssignments.map((a) => a.providerId)],
     event: 'SERVICE_ADDED',
   });
-  return getCaseDetail(caseId, provider);
+  const view = await getCaseDetail(caseId, provider);
+  return { ...view, added_service_routes: routes };
 }
 
 async function listCases(user, query) {
